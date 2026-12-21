@@ -4,7 +4,7 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.4.0";
+  const VERSION = "0.4.1";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "alfred-cache-v1";

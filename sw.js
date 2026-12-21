@@ -1,6 +1,6 @@
 // Service worker ALFRED : met en cache l'application elle-même pour l'ouvrir hors ligne.
 // Les données (Supabase) ne passent jamais par ce cache.
-const CACHE = "alfred-shell-0.4.0";
+const CACHE = "alfred-shell-0.4.1";
 const SHELL = [
   "./",
   "./index.html",
@@ -30,9 +30,10 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
-  // Réseau d'abord (version la plus récente), cache en secours hors ligne.
+  // Réseau d'abord, en revalidant auprès du serveur (pas de copie périmée du navigateur),
+  // cache en secours hors ligne.
   event.respondWith(
-    fetch(event.request)
+    fetch(new Request(event.request.url, { cache: "no-cache", credentials: "same-origin" }))
       .then((response) => {
         if (response.ok) {
           const copy = response.clone();
