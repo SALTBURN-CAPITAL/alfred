@@ -1,6 +1,6 @@
 // Service worker ALFRED : met en cache l'application elle-même pour l'ouvrir hors ligne.
 // Les données (Supabase) ne passent jamais par ce cache.
-const CACHE = "alfred-shell-0.4.1";
+const CACHE = "alfred-shell-0.5.0";
 const SHELL = [
   "./",
   "./index.html",

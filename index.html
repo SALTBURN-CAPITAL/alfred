@@ -132,6 +132,20 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: rgba(20
 .hours { display: flex; justify-content: space-between; margin: 14px 0 10px; text-align: center; }
 .hour { display: flex; flex-direction: column; gap: 2px; font-size: 14px; min-width: 40px; }
 .news-link { color: var(--text); }
+.check.static { cursor: default; }
+.row.sub { padding-left: 26px; }
+.row-title.important { color: var(--gold); }
+.mail-subject, .snippet { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.snippet { font-size: 12px; opacity: .85; }
+.space-block + .space-block { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.space-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 2px; }
+.meta.warn { color: var(--down); }
+.row-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.field.connect { margin-top: 12px; }
+.field.connect .chips { margin: 2px 0 8px; }
+.inline-form { display: flex; gap: 8px; align-items: center; }
+.inline-form input { flex: 1; padding: 8px 12px; font-size: 15px; }
+.chip:disabled, .btn:disabled { opacity: .5; cursor: default; }
 .news-link:active { color: var(--gold); }
 .notice { background: rgba(201, 106, 92, .12); border: 1px solid rgba(201, 106, 92, .35); color: var(--text); border-radius: 10px; padding: 10px 12px; font-size: 14px; margin: 0; }
 

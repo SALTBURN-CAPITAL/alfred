@@ -1,10 +1,11 @@
 // ALFRED — web app
 // Saisie et consultation : Aujourd'hui, Mémoire, Tâches, Agenda, Projets, Réglages.
+// Gmail et Google Tasks sont lus par le serveur, en lecture seule, et rangés par espace (Perso, GEXIA…).
 // Tout le contenu saisi est inséré dans le DOM comme texte (jamais comme HTML).
 "use strict";
 
 (() => {
-  const VERSION = "0.4.1";
+  const VERSION = "0.5.0";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "alfred-cache-v1";
@@ -26,6 +27,11 @@
 
   // Flux du serveur (météo, marchés, crypto, actualités), lu avec la session de l'app.
   const FEED_URL = config.url + "/functions/v1/widget-feed";
+  // Connexion des comptes Google (lecture seule), gérée par le serveur.
+  const GOOGLE_URL = config.url + "/functions/v1/google-oauth";
+  const SCOPE_GMAIL = "https://www.googleapis.com/auth/gmail.readonly";
+  const SCOPE_TASKS = "https://www.googleapis.com/auth/tasks.readonly";
+  const KNOWN_SPACES = ["Perso", "GEXIA", "SALTBURN CAPITAL"];
   const sb = window.supabase.createClient(config.url, config.key, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit", storageKey: "alfred-auth" },
   });
@@ -72,13 +78,15 @@
       memoryFilter: "inbox",
       taskFilter: "open",
       taskProject: "all",
+      taskSpace: "all",
+      googleBusy: false,
       sheet: null,
       newToken: null,
     },
   };
 
   function emptyData() {
-    return { profile: null, projects: [], tasks: [], memory: [], events: [], calendarSyncedAt: null, briefing: null, tokens: [], location: null };
+    return { profile: null, projects: [], tasks: [], memory: [], events: [], calendarSyncedAt: null, briefing: null, tokens: [], location: null, googleAccounts: [] };
   }
 
   // -------------------------------------------------------------------------
@@ -330,10 +338,11 @@
         sb.from("briefings").select("*").order("briefing_date", { ascending: false }).order("version", { ascending: false }).limit(1).maybeSingle(),
         sb.from("widget_tokens").select("id, label, created_at, last_used_at, revoked_at").order("created_at", { ascending: false }),
         sb.from("user_locations").select("place, updated_at").maybeSingle(),
+        sb.from("google_accounts").select("id, email, space, scopes, status, connected_at, synced_at, last_error").order("connected_at"),
       ]);
       const failed = results.find((result) => result.error);
       if (failed) throw failed.error;
-      const [profile, projects, tasks, memory, calendar, briefing, tokens, location] = results.map((result) => result.data);
+      const [profile, projects, tasks, memory, calendar, briefing, tokens, location, googleAccounts] = results.map((result) => result.data);
       state.data = {
         profile,
         projects: projects || [],
@@ -344,6 +353,7 @@
         briefing,
         tokens: tokens || [],
         location,
+        googleAccounts: googleAccounts || [],
       };
       await feedTask;
       state.syncedAt = new Date().toISOString();
@@ -358,11 +368,15 @@
     }
   }
 
+  async function accessToken() {
+    const { data } = await sb.auth.getSession();
+    return (data && data.session && data.session.access_token) || null;
+  }
+
   // Flux du serveur : en cas d'échec, la dernière version reçue reste affichée avec son heure.
   async function loadFeed() {
     try {
-      const { data } = await sb.auth.getSession();
-      const token = data && data.session && data.session.access_token;
+      const token = await accessToken();
       if (!token) return;
       const response = await fetch(FEED_URL, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
       if (!response.ok) throw new Error(`Serveur ALFRED : réponse ${response.status}`);
@@ -372,6 +386,55 @@
       state.feedError = null;
     } catch (error) {
       state.feedError = errorText(error);
+    }
+  }
+
+  // Relier un compte Google : le serveur prépare la demande, puis Google affiche son écran de consentement.
+  // Au retour, une page d'ALFRED indique le résultat ; l'app se met à jour quand on y revient.
+  async function startGoogle(space) {
+    if (state.ui.googleBusy) return;
+    state.ui.googleBusy = true;
+    render();
+    try {
+      const token = await accessToken();
+      if (!token) throw new Error("Session expirée. Reconnectez-vous.");
+      const response = await fetch(`${GOOGLE_URL}/start`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ space }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data.url !== "string" || !data.url.startsWith("https://accounts.google.com/")) {
+        throw new Error(data.error || `Serveur ALFRED : réponse ${response.status}`);
+      }
+      location.assign(data.url);
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      state.ui.googleBusy = false;
+      render();
+    }
+  }
+
+  // Retirer un compte : le serveur retire l'accès chez Google, puis efface le compte et son jeton.
+  async function disconnectGoogle(account) {
+    try {
+      const token = await accessToken();
+      if (!token) throw new Error("Session expirée. Reconnectez-vous.");
+      const response = await fetch(`${GOOGLE_URL}/disconnect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ accountId: account.id }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) throw new Error(data.error || `Serveur ALFRED : réponse ${response.status}`);
+      state.data.googleAccounts = state.data.googleAccounts.filter((item) => item.id !== account.id);
+      toast(data.revoked ? "Compte retiré, accès Google supprimé" : "Compte retiré d'ALFRED. Google n'a pas confirmé : vérifiez les accès dans votre compte Google.");
+      await loadFeed();
+      saveCache();
+      render();
+    } catch (error) {
+      toast(errorText(error), "error");
     }
   }
 
@@ -418,24 +481,6 @@
     state.data.memory = state.data.memory.filter((item) => item.id !== id);
     saveCache();
     render();
-  }
-
-  async function convertMemoryToTask(item) {
-    const task = await run(
-      sb
-        .from("tasks")
-        .insert({
-          title: item.content.slice(0, 500),
-          priority: 2,
-          due_at: item.review_on ? localIso(item.review_on, "18:00") : null,
-          category: item.category ? CATEGORY_LABEL[item.category] : null,
-          origin_memory_id: item.id,
-        })
-        .select()
-        .single(),
-    );
-    state.data.tasks.unshift(task);
-    await updateMemory(item.id, { status: "converted", converted_task_id: task.id }, "Transformée en tâche");
   }
 
   async function saveTask(values, id) {
@@ -514,7 +559,7 @@
   }
 
   async function exportData() {
-    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings", "user_locations", "device_calendars"];
+    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings", "user_locations", "device_calendars", "google_accounts"];
     const results = await Promise.all(tables.map((table) => sb.from(table).select("*")));
     const failed = results.find((result) => result.error);
     if (failed) {
@@ -772,6 +817,73 @@
   }
 
   // -------------------------------------------------------------------------
+  // Google : tâches (Google Tasks) et emails (Gmail), en lecture seule
+  // -------------------------------------------------------------------------
+
+  // Échéance Google Tasks (date seule, affichée à midi) : en retard, aujourd'hui, demain, ou la date.
+  function dueText(due, overdue) {
+    if (!due) return null;
+    const day = due.slice(0, 10);
+    if (overdue) return `En retard · ${fmtDayMonth(day)}`;
+    if (day === todayYmd()) return "Aujourd'hui";
+    if (day === offsetYmd(1)) return "Demain";
+    return `Échéance ${fmtDayMonth(day)}`;
+  }
+
+  function googleTaskRow(task, { showList = false } = {}) {
+    const meta = [showList ? task.list : null, dueText(task.due, task.overdue), task.notes].filter(Boolean).join(" · ");
+    return h("li", { class: `row${task.subtask ? " sub" : ""}` },
+      h("span", { class: `check static${task.overdue || task.today ? " high" : ""}`, "aria-hidden": "true" }),
+      h("span", { class: "row-main static" },
+        h("span", { class: "row-title" }, task.title),
+        meta ? h("span", { class: `row-meta${task.overdue ? " overdue" : ""}` }, meta) : null,
+      ),
+    );
+  }
+
+  function priorityRow(item) {
+    const meta = [item.project, dueText(item.due, item.overdue)].filter(Boolean).join(" · ");
+    return h("li", { class: "row" },
+      dot(item.overdue ? "var(--down)" : item.priority === 1 ? "var(--gold)" : "var(--muted)"),
+      h("span", { class: "row-main static" },
+        h("span", { class: "row-title" }, item.title),
+        meta ? h("span", { class: `row-meta${item.overdue ? " overdue" : ""}` }, meta) : null,
+      ),
+    );
+  }
+
+  function mailRow(item) {
+    return h("li", { class: "row" },
+      h("span", { class: "row-main static" },
+        h("span", { class: `row-title${item.important ? " important" : ""}` }, item.sender),
+        h("span", { class: "row-meta mail-subject" }, item.subject),
+        item.snippet ? h("span", { class: "row-meta snippet" }, item.snippet) : null,
+      ),
+    );
+  }
+
+  const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;
+
+  function emailsCard() {
+    const emails = state.feed && state.feed.emails;
+    if (!emails) return null;
+    return card("Emails", plural(emails.unread, "non lu"),
+      emails.spaces.map((space) =>
+        h("div", { class: "space-block" },
+          h("div", { class: "space-head" },
+            h("span", { class: "field-label" }, space.space),
+            h("span", { class: `meta${space.status === "reconnecter" ? " warn" : ""}` },
+              space.status === "reconnecter" ? "À reconnecter" : space.unread === null ? "Pas encore lu" : plural(space.unread, "non lu")),
+          ),
+          space.items.length
+            ? h("ul", { class: "list" }, space.items.slice(0, 3).map(mailRow))
+            : h("p", { class: "empty small" }, space.status === "reconnecter" ? "Accès Google à renouveler dans Réglages." : "Aucun email non lu à signaler."),
+        )),
+      h("p", { class: "source" }, "Gmail, boîte de réception (aperçu hors promotions et réseaux sociaux) · lecture seule : aucun email n'est envoyé, archivé ni supprimé."),
+    );
+  }
+
+  // -------------------------------------------------------------------------
   // Sources du serveur : météo, marchés, crypto, actualités
   // -------------------------------------------------------------------------
 
@@ -919,6 +1031,18 @@
     );
   }
 
+  // État d'une source Google d'après le flux : comptes reliés, dernière lecture, ou ce qui manque.
+  function googleStatus(kind) {
+    const feed = state.feed;
+    if (!feed) return state.feedError || "En attente du serveur";
+    const accounts = ((feed.google && feed.google.accounts) || []).filter((account) => account[kind]);
+    if (!accounts.length) return "Pas encore connecté";
+    if (accounts.some((account) => account.status === "reconnecter")) return "Compte à reconnecter (Réglages)";
+    const synced = accounts.map((account) => account.syncedAt).filter(Boolean).sort()[0];
+    if (!synced || accounts.some((account) => !account.syncedAt)) return accounts.map((account) => account.error).find(Boolean) || "Première lecture en cours";
+    return `${plural(accounts.length, "compte")} · ${fmtWhen(synced)}`;
+  }
+
   function sourcesCard() {
     const feed = state.feed;
     const status = (section, label, missing) => {
@@ -932,11 +1056,11 @@
       ["Crypto", status(feed && feed.crypto, "CoinGecko", "Indisponible")],
       ["Actualités", status(feed && feed.news, "Flux RSS", "Indisponible")],
       ["Calendrier de l'iPhone", state.data.calendarSyncedAt ? `Synchronisé à ${fmtTime(state.data.calendarSyncedAt)}` : "Pas encore synchronisé"],
-      ["Google Tasks", "Pas encore connecté"],
-      ["Gmail", "Pas encore connecté"],
+      ["Google Tasks", googleStatus("tasks")],
+      ["Gmail", googleStatus("gmail")],
     ];
     return card("Sources", null,
-      h("ul", { class: "sources" }, rows.map(([name, value]) => h("li", null, h("span", null, name), h("span", { class: /^Non actualisé|Indisponible|réponse/i.test(value) ? "warn" : "muted" }, value)))),
+      h("ul", { class: "sources" }, rows.map(([name, value]) => h("li", null, h("span", null, name), h("span", { class: /^Non actualisé|Indisponible|réponse|reconnecter|pas encore configurée|refusé/i.test(value) ? "warn" : "muted" }, value)))),
       state.feedError && feed ? h("p", { class: "source warn" }, `Dernière actualisation impossible : ${state.feedError}`) : null,
     );
   }
@@ -947,6 +1071,8 @@
     const open = state.data.tasks.filter((task) => task.status !== "done").sort(sortTasks);
     const overdue = open.filter(isOverdue).length;
     const upcoming = state.data.events.filter(notFinished).slice(0, 4);
+    // Priorités : Google Tasks dès qu'un compte y donne accès, sinon les anciennes tâches d'ALFRED.
+    const google = state.feed && state.feed.priorities && state.feed.priorities.source === "Google Tasks" ? state.feed.priorities : null;
     const briefing = state.data.briefing;
 
     return h("main", null,
@@ -962,10 +1088,16 @@
       card("À revoir aujourd'hui", due.length ? `${due.length}` : null,
         due.length ? h("ul", { class: "list" }, due.map((item) => memoryRow(item))) : empty("Rien à revoir aujourd'hui."),
       ),
-      card("Priorités", open.length ? `${open.length} en cours${overdue ? ` · ${overdue} en retard` : ""}` : null,
-        open.length ? h("ul", { class: "list" }, open.slice(0, 3).map(taskRow)) : empty("Aucune tâche en cours."),
-        open.length > 3 ? h("a", { class: "more", href: "#taches" }, "Toutes les tâches") : null,
-      ),
+      google
+        ? card("Priorités", google.total ? `${google.total} ouverte${google.total > 1 ? "s" : ""}${google.overdue ? ` · ${google.overdue} en retard` : ""}` : null,
+            google.items.length ? h("ul", { class: "list" }, google.items.slice(0, 4).map(priorityRow)) : empty("Aucune tâche ouverte dans Google Tasks."),
+            h("a", { class: "more", href: "#taches" }, "Toutes les tâches"),
+          )
+        : card("Priorités", open.length ? `${open.length} en cours${overdue ? ` · ${overdue} en retard` : ""}` : null,
+            open.length ? h("ul", { class: "list" }, open.slice(0, 3).map(taskRow)) : empty("Aucune tâche en cours. Reliez Google Tasks dans Réglages."),
+            open.length > 3 ? h("a", { class: "more", href: "#taches" }, "Toutes les tâches") : null,
+          ),
+      emailsCard(),
       card("Prochains rendez-vous", null,
         upcoming.length ? h("ul", { class: "list" }, upcoming.map((event) => {
           const row = eventRow(event);
@@ -989,7 +1121,7 @@
     });
     if (filter === "review") items.sort((a, b) => a.review_on.localeCompare(b.review_on));
     return h("main", null,
-      header("Mémoire", "Tout ce qui ne doit pas forcément devenir une tâche."),
+      header("Mémoire", "Vos notes, gardées dans ALFRED. Les tâches vivent dans Google Tasks."),
       card(null, null, quickCapture()),
       segmented([["inbox", "Boîte"], ["review", "À revoir"], ["archived", "Archives"]], filter, (value) => {
         state.ui.memoryFilter = value;
@@ -1041,26 +1173,52 @@
     return form;
   }
 
+  // Tâches : Google Tasks en lecture seule, par espace puis par liste, dans l'ordre choisi dans Google Tasks.
   function viewTasks() {
-    const { taskFilter, taskProject } = state.ui;
-    let tasks = state.data.tasks.filter((task) => (taskFilter === "done" ? task.status === "done" : task.status !== "done"));
-    if (taskProject !== "all") tasks = tasks.filter((task) => String(task.project_id || "none") === taskProject);
-    tasks.sort(taskFilter === "done" ? (a, b) => String(b.completed_at).localeCompare(String(a.completed_at)) : sortTasks);
-    const groups = taskFilter === "done" ? [["", tasks]] : [1, 2, 3].map((p) => [PRIORITY_LABEL[p], tasks.filter((task) => task.priority === p)]).filter(([, list]) => list.length);
-    const projectChips = [["all", "Tous"], ...state.data.projects.filter((p) => !p.archived).map((p) => [String(p.id), p.name]), ["none", "Sans projet"]];
+    const tasks = state.feed && state.feed.tasks;
+    const spaces = tasks ? tasks.spaces : [];
+    const filter = spaces.some((space) => space.space === state.ui.taskSpace) ? state.ui.taskSpace : "all";
+    const shown = filter === "all" ? spaces : spaces.filter((space) => space.space === filter);
+    const legacy = state.data.tasks.filter((task) => task.status !== "done").sort(sortTasks);
+
+    const spaceCards = (space) => {
+      const lists = [];
+      for (const task of space.items) {
+        let group = lists.find((entry) => entry.name === task.list);
+        if (!group) lists.push((group = { name: task.list, items: [] }));
+        group.items.push(task);
+      }
+      const warn = space.status === "reconnecter"
+        ? h("p", { class: "source warn" }, "Accès Google à renouveler : Réglages › Comptes Google.")
+        : space.error ? h("p", { class: "source warn" }, space.error) : null;
+      const synced = space.syncedAt ? h("p", { class: "source" }, `Google Tasks · ${space.stale ? "non actualisé, " : ""}lu ${fmtWhen(space.syncedAt) === fmtTime(space.syncedAt) ? `à ${fmtTime(space.syncedAt)}` : `le ${fmtWhen(space.syncedAt)}`}`) : null;
+      if (!lists.length) return [card(space.space, "0", empty("Aucune tâche ouverte."), warn, synced)];
+      return lists.map((list, i) =>
+        card(lists.length > 1 || (list.name !== "Mes tâches" && list.name !== "My Tasks") ? `${space.space} · ${list.name}` : space.space, String(list.items.length),
+          h("ul", { class: "list" }, list.items.map((task) => googleTaskRow(task))),
+          i === lists.length - 1 ? [warn, synced] : null,
+        ));
+    };
 
     return h("main", null,
-      header("Tâches"),
-      h("details", { class: "card add" }, h("summary", null, icon("plus", 18), "Nouvelle tâche"), taskForm(null)),
-      segmented([["open", "À faire"], ["done", "Terminées"]], taskFilter, (value) => {
-        state.ui.taskFilter = value;
-        render();
-      }),
-      h("div", { class: "chips scroll" }, projectChips.map(([key, label]) =>
-        h("button", { type: "button", class: `chip${key === taskProject ? " on" : ""}`, onclick: () => { state.ui.taskProject = key; render(); } }, label))),
-      tasks.length
-        ? groups.map(([label, list]) => card(label ? `Priorité ${label.toLowerCase()}` : null, label ? String(list.length) : null, h("ul", { class: "list" }, list.map(taskRow))))
-        : card(null, null, empty(taskFilter === "done" ? "Aucune tâche terminée." : "Aucune tâche en cours.")),
+      header("Tâches", tasks ? `Google Tasks · ${plural(tasks.open, "ouverte")}${tasks.overdue ? ` · ${tasks.overdue} en retard` : ""}` : "Google Tasks, en lecture seule"),
+      spaces.length > 1
+        ? h("div", { class: "chips scroll" }, [["all", "Tous"], ...spaces.map((space) => [space.space, space.space])].map(([key, label]) =>
+            h("button", { type: "button", class: `chip${key === filter ? " on" : ""}`, onclick: () => { state.ui.taskSpace = key; render(); } }, label)))
+        : null,
+      tasks
+        ? shown.flatMap(spaceCards)
+        : card(null, null,
+            empty(state.feed ? "Google Tasks n'est pas encore relié." : state.feedError || "En attente du serveur."),
+            h("a", { class: "more", href: "#reglages" }, "Relier un compte Google"),
+          ),
+      legacy.length
+        ? card("Tâches saisies dans ALFRED", String(legacy.length),
+            h("ul", { class: "list" }, legacy.map(taskRow)),
+            h("p", { class: "source" }, "Saisies avec une version précédente. Les nouvelles tâches se créent dans Google Tasks."),
+          )
+        : null,
+      h("p", { class: "source center" }, "Lecture seule : pour ajouter ou cocher une tâche, utilisez Google Tasks. Les notes restent dans Mémoire."),
     );
   }
 
@@ -1088,7 +1246,7 @@
       ["projets", "Projets", `${state.data.projects.filter((p) => !p.archived).length} actifs`],
       ["marches", "Marchés", "Indices, matières premières, actions, crypto"],
       ["actualites", "Actualités", "Immobilier, économie, monde, France"],
-      ["reglages", "Réglages", "Widget, export, compte"],
+      ["reglages", "Réglages", "Comptes Google, widget, export, compte"],
     ];
     return h("main", null,
       header("Plus"),
@@ -1183,6 +1341,51 @@
     );
   }
 
+  function googleAccountRow(account) {
+    const scopes = account.scopes || [];
+    const access = [scopes.includes(SCOPE_GMAIL) ? "Gmail" : null, scopes.includes(SCOPE_TASKS) ? "Tasks" : null].filter(Boolean).join(" + ") || "aucun accès";
+    const status = account.status === "reconnecter"
+      ? "à reconnecter"
+      : account.last_error
+        ? account.last_error
+        : account.synced_at ? `lu ${fmtWhen(account.synced_at) === fmtTime(account.synced_at) ? `à ${fmtTime(account.synced_at)}` : `le ${fmtWhen(account.synced_at)}`}` : "première lecture en attente";
+    const problem = account.status === "reconnecter" || Boolean(account.last_error);
+    return h("li", { class: "row" },
+      h("span", { class: "row-main static" },
+        h("span", { class: "row-title" }, account.email),
+        h("span", { class: "row-meta" }, `${account.space} · ${access}`),
+        h("span", { class: `row-meta${problem ? " overdue" : ""}` }, status),
+      ),
+      h("span", { class: "row-actions" },
+        account.status === "reconnecter" ? h("button", { type: "button", class: "btn ghost small", disabled: state.ui.googleBusy, onclick: () => startGoogle(account.space) }, "Reconnecter") : null,
+        confirmButton("Retirer", "Confirmer", () => disconnectGoogle(account)),
+      ),
+    );
+  }
+
+  function googleCard() {
+    const accounts = state.data.googleAccounts || [];
+    const other = h("input", { type: "text", maxlength: 40, placeholder: "Autre espace, par exemple ATF", "aria-label": "Autre espace" });
+    return card("Comptes Google", accounts.length ? String(accounts.length) : null,
+      h("p", { class: "muted small" }, "ALFRED lit vos emails non lus (Gmail) et vos tâches (Google Tasks), en lecture seule : rien n'est envoyé, modifié, archivé ni supprimé. Chaque compte est rangé dans un espace."),
+      accounts.length ? h("ul", { class: "list" }, accounts.map(googleAccountRow)) : null,
+      h("div", { class: "field connect" },
+        h("span", { class: "field-label" }, "Relier un compte dans l'espace"),
+        h("div", { class: "chips" }, KNOWN_SPACES.map((space) =>
+          h("button", { type: "button", class: "chip", disabled: state.ui.googleBusy, onclick: () => startGoogle(space) }, space))),
+        h("form", {
+          class: "inline-form",
+          onsubmit: (event) => {
+            event.preventDefault();
+            const space = other.value.replace(/\s+/g, " ").trim();
+            if (space) startGoogle(space);
+          },
+        }, other, h("button", { type: "submit", class: "btn ghost small", disabled: state.ui.googleBusy }, "Relier")),
+      ),
+      h("p", { class: "hint" }, "Choisissez l'espace, puis l'adresse Google à relier. Google signale que l'application n'est pas validée : c'est normal pour votre application privée, touchez « Continuer »."),
+    );
+  }
+
   function viewSettings() {
     const user = state.session && state.session.user;
     const tokens = state.data.tokens;
@@ -1197,6 +1400,7 @@
           h("button", { type: "button", class: "btn ghost", onclick: signOut }, "Se déconnecter"),
         ),
       ),
+      googleCard(),
       card("Données envoyées par le widget", null,
         h("p", { class: "muted small" }, "Le widget envoie sa position arrondie à environ 1 km (pour la météo) et les 7 prochains jours du calendrier de l'iPhone. Chaque envoi remplace le précédent, sans historique."),
         h("p", null, state.data.location ? `Position : ${state.data.location.place || "lieu sans nom"} · ${fmtWhen(state.data.location.updated_at)}` : "Position : aucune"),
@@ -1279,9 +1483,7 @@
         h("div", { class: "grid2" }, field("Catégorie", category), field("À revoir le", review)),
         h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, "Enregistrer")),
         h("div", { class: "sheet-actions" },
-          item.status === "converted"
-            ? h("p", { class: "muted small" }, "Déjà transformée en tâche.")
-            : h("button", { type: "button", class: "btn ghost", onclick: async () => { await convertMemoryToTask(item); closeSheet(); } }, "Transformer en tâche"),
+          item.status === "converted" ? h("p", { class: "muted small" }, "Transformée en tâche avec une version précédente.") : null,
           item.status === "archived"
             ? h("button", { type: "button", class: "btn ghost", onclick: async () => { await updateMemory(item.id, { status: "inbox" }, "Note restaurée"); closeSheet(); } }, "Restaurer")
             : h("button", { type: "button", class: "btn ghost", onclick: async () => { await updateMemory(item.id, { status: "archived" }, "Note archivée"); closeSheet(); } }, "Archiver"),
