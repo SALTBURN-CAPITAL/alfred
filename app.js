@@ -5,7 +5,7 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.5.0";
+  const VERSION = "0.5.1";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "alfred-cache-v1";
@@ -867,19 +867,21 @@
   function emailsCard() {
     const emails = state.feed && state.feed.emails;
     if (!emails) return null;
-    return card("Emails", plural(emails.unread, "non lu"),
+    // Serveur récent : non lus reçus depuis 48 heures (emails.hours), hors promotions et réseaux sociaux.
+    const period = emails.hours ? ` · ${emails.hours} h` : "";
+    return card("Emails", plural(emails.unread, "non lu") + period,
       emails.spaces.map((space) =>
         h("div", { class: "space-block" },
           h("div", { class: "space-head" },
             h("span", { class: "field-label" }, space.space),
             h("span", { class: `meta${space.status === "reconnecter" ? " warn" : ""}` },
-              space.status === "reconnecter" ? "À reconnecter" : space.unread === null ? "Pas encore lu" : plural(space.unread, "non lu")),
+              space.status === "reconnecter" ? "À reconnecter" : space.unread === null ? "Pas encore lu" : plural(space.unread, "non lu") + (space.capped ? " et plus" : "")),
           ),
           space.items.length
             ? h("ul", { class: "list" }, space.items.slice(0, 3).map(mailRow))
-            : h("p", { class: "empty small" }, space.status === "reconnecter" ? "Accès Google à renouveler dans Réglages." : "Aucun email non lu à signaler."),
+            : h("p", { class: "empty small" }, space.status === "reconnecter" ? "Accès Google à renouveler dans Réglages." : emails.hours ? `Aucun email non lu depuis ${emails.hours} h.` : "Aucun email non lu à signaler."),
         )),
-      h("p", { class: "source" }, "Gmail, boîte de réception (aperçu hors promotions et réseaux sociaux) · lecture seule : aucun email n'est envoyé, archivé ni supprimé."),
+      h("p", { class: "source" }, `Gmail : non lus de la boîte de réception${emails.hours ? ` reçus depuis ${emails.hours} h` : ""}, hors promotions et réseaux sociaux · lecture seule : aucun email n'est envoyé, archivé ni supprimé.`),
     );
   }
 
