@@ -12,6 +12,18 @@
   const FEED_KEY = "alfred-feed-v1";
 
   const config = window.ALFRED_CONFIG;
+  // Versions JARVIS : session, cache et notes en attente sont repris sous le nouveau nom, une seule fois.
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith("jarvis-")) continue;
+      const renamed = "alfred-" + key.slice("jarvis-".length);
+      if (localStorage.getItem(renamed) === null) localStorage.setItem(renamed, localStorage.getItem(key));
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Stockage indisponible : rien à reprendre.
+  }
+
   // Flux du serveur (météo, marchés, crypto, actualités), lu avec la session de l'app.
   const FEED_URL = config.url + "/functions/v1/widget-feed";
   const sb = window.supabase.createClient(config.url, config.key, {
