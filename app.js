@@ -1,0 +1,1328 @@
+// J.A.R.V.I.S. — web app (Phase 3)
+// Saisie et consultation : Aujourd'hui, Mémoire, Tâches, Agenda, Projets, Réglages.
+// Tout le contenu saisi est inséré dans le DOM comme texte (jamais comme HTML).
+"use strict";
+
+(() => {
+  const VERSION = "0.2.0";
+  const PASSWORD_MIN = 12;
+  const LOCALE = "fr-FR";
+  const CACHE_KEY = "jarvis-cache-v1";
+  const QUEUE_KEY = "jarvis-queue-v1";
+
+  const config = window.JARVIS_CONFIG;
+  const sb = window.supabase.createClient(config.url, config.key, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit", storageKey: "jarvis-auth" },
+  });
+
+  const CATEGORIES = [
+    ["idee", "Idée"],
+    ["remarque", "Remarque"],
+    ["information", "Information"],
+    ["achat", "Achat à envisager"],
+    ["projet_futur", "Projet futur"],
+    ["rappel", "Rappel"],
+    ["question", "Question"],
+    ["a_consulter", "À consulter"],
+    ["ne_pas_oublier", "À ne pas oublier"],
+  ];
+  const CATEGORY_LABEL = Object.fromEntries(CATEGORIES);
+  const PRIORITY_LABEL = { 1: "Haute", 2: "Normale", 3: "Basse" };
+  const PROJECT_COLORS = ["#C8B07A", "#8FA7C9", "#5E9E7E", "#A99BC9", "#9E998F", "#C96A5C", "#6FA3A8"];
+
+  const TABS = [
+    { id: "aujourdhui", label: "Aujourd'hui", icon: "sun" },
+    { id: "memoire", label: "Mémoire", icon: "tray" },
+    { id: "taches", label: "Tâches", icon: "check" },
+    { id: "agenda", label: "Agenda", icon: "calendar" },
+    { id: "plus", label: "Plus", icon: "dots" },
+  ];
+  const SUBVIEWS = { projets: "plus", marches: "plus", reglages: "plus" };
+  // Ancres utilisées par le widget et par les anciennes versions.
+  const ALIASES = { briefing: "aujourdhui", meteo: "aujourdhui", emails: "aujourdhui", notes: "memoire", priorites: "taches" };
+
+  const state = {
+    session: null,
+    data: emptyData(),
+    syncedAt: null,
+    offline: !navigator.onLine,
+    loading: false,
+    ui: {
+      loginStep: "password",
+      loginNotice: "",
+      passwordSetup: null,
+      loginEmail: "",
+      memoryFilter: "inbox",
+      taskFilter: "open",
+      taskProject: "all",
+      sheet: null,
+      newToken: null,
+    },
+  };
+
+  function emptyData() {
+    return { profile: null, projects: [], tasks: [], memory: [], events: [], briefing: null, tokens: [] };
+  }
+
+  // -------------------------------------------------------------------------
+  // Outils
+  // -------------------------------------------------------------------------
+
+  function h(tag, props, ...children) {
+    const el = document.createElement(tag);
+    if (props) {
+      for (const [key, value] of Object.entries(props)) {
+        if (value === null || value === undefined || value === false) continue;
+        if (key === "class") el.className = value;
+        else if (key.startsWith("on") && typeof value === "function") el.addEventListener(key.slice(2), value);
+        else if (key === "value") el.value = value;
+        else if (key === "checked") el.checked = Boolean(value);
+        else el.setAttribute(key, value === true ? "" : String(value));
+      }
+    }
+    for (const child of children.flat(Infinity)) {
+      if (child === null || child === undefined || child === false) continue;
+      el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return el;
+  }
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ICONS = {
+    sun: ["M12 4V2", "M12 22v-2", "M4 12H2", "M22 12h-2", "M5.6 5.6 4.2 4.2", "M19.8 19.8l-1.4-1.4", "M5.6 18.4l-1.4 1.4", "M19.8 4.2l-1.4 1.4", "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"],
+    tray: ["M3 13h5l1.5 3h5L16 13h5", "M5 5h14l2 8v6H3v-6z"],
+    check: ["M4 4h16v16H4z", "M8 12l3 3 5-6"],
+    calendar: ["M4 6h16v14H4z", "M4 10h16", "M8 3v4", "M16 3v4"],
+    dots: ["M5 12h.01", "M12 12h.01", "M19 12h.01"],
+    plus: ["M12 5v14", "M5 12h14"],
+    refresh: ["M20 11a8 8 0 1 0-2.3 5.7", "M20 5v6h-6"],
+    mic: ["M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z", "M5 11a7 7 0 0 0 14 0", "M12 18v3"],
+    chevron: ["M9 6l6 6-6 6"],
+  };
+
+  function icon(name, size = 22) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", size);
+    svg.setAttribute("height", size);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", name === "dots" ? "3" : "1.5");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const d of ICONS[name] || []) {
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", d);
+      svg.append(path);
+    }
+    return svg;
+  }
+
+  const pad = (n) => String(n).padStart(2, "0");
+  const ymd = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const todayYmd = () => ymd(new Date());
+  const offsetYmd = (days) => {
+    const date = new Date();
+    date.setDate(date.getDate() + days);
+    return ymd(date);
+  };
+  const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+  const fmtTime = (iso) => new Date(iso).toLocaleTimeString(LOCALE, { hour: "2-digit", minute: "2-digit" });
+  const fmtLongDate = (date) =>
+    capitalize(date.toLocaleDateString(LOCALE, { weekday: "long", day: "numeric", month: "long" }));
+  const fmtDayMonth = (value) => {
+    const date = value.length === 10 ? new Date(`${value}T12:00:00`) : new Date(value);
+    return date.toLocaleDateString(LOCALE, { day: "numeric", month: "short" });
+  };
+
+  function dayLabel(ymdValue) {
+    if (ymdValue === todayYmd()) return "Aujourd'hui";
+    if (ymdValue === offsetYmd(1)) return "Demain";
+    if (ymdValue === offsetYmd(-1)) return "Hier";
+    return fmtLongDate(new Date(`${ymdValue}T12:00:00`));
+  }
+
+  // Une date (AAAA-MM-JJ) et une heure (HH:MM) locales vers un instant ISO.
+  function localIso(dateValue, timeValue) {
+    const [y, m, d] = dateValue.split("-").map(Number);
+    const [hh, mm] = (timeValue || "18:00").split(":").map(Number);
+    return new Date(y, m - 1, d, hh, mm).toISOString();
+  }
+
+  function isOverdue(task) {
+    return task.status !== "done" && task.due_at && new Date(task.due_at) < new Date();
+  }
+
+  function sortTasks(a, b) {
+    const overdue = Number(Boolean(isOverdue(b))) - Number(Boolean(isOverdue(a)));
+    if (overdue) return overdue;
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    const dueA = a.due_at ? Date.parse(a.due_at) : Infinity;
+    const dueB = b.due_at ? Date.parse(b.due_at) : Infinity;
+    if (dueA !== dueB) return dueA - dueB;
+    return Date.parse(a.created_at) - Date.parse(b.created_at);
+  }
+
+  function projectById(id) {
+    return state.data.projects.find((project) => project.id === id) || null;
+  }
+
+  function errorText(error) {
+    const message = String((error && error.message) || error || "");
+    const code = String((error && error.code) || "");
+    if (!navigator.onLine || /fetch|network|Failed to/i.test(message)) return "Connexion impossible. Réessayez quand le réseau sera revenu.";
+    if (/row-level security|permission denied/i.test(message)) return "Action refusée par le serveur.";
+    if (code === "invalid_credentials" || /Invalid login credentials/i.test(message)) return "Email ou mot de passe incorrect.";
+    if (code === "email_not_confirmed" || /Email not confirmed/i.test(message)) return "Adresse pas encore confirmée : utilisez « Première connexion ou mot de passe oublié ».";
+    if (/rate.?limit|too many/i.test(code + " " + message) || (error && error.status === 429)) return "Trop de demandes d'affilée. Réessayez dans une heure.";
+    if (code === "same_password" || /should be different/i.test(message)) return "Le nouveau mot de passe doit être différent de l'ancien.";
+    if (code === "weak_password" || /Password should/i.test(message)) return `Mot de passe refusé : ${PASSWORD_MIN} caractères minimum.`;
+    if (code === "session_not_found" || /Auth session missing/i.test(message)) return "Session expirée. Reconnectez-vous.";
+    return message || "Une erreur est survenue.";
+  }
+
+  let toastTimer = null;
+  function toast(message, kind = "info") {
+    let el = document.getElementById("toast");
+    if (!el) {
+      el = h("div", { id: "toast", role: "status", "aria-live": "polite" });
+      document.body.append(el);
+    }
+    el.textContent = message;
+    el.className = `toast show ${kind}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      el.className = "toast";
+    }, 3200);
+  }
+
+  async function run(request, success) {
+    const { data, error } = await request;
+    if (error) {
+      toast(errorText(error), "error");
+      throw error;
+    }
+    if (success) toast(success);
+    return data;
+  }
+
+  // Bouton à confirmer d'un second toucher (évite les fenêtres de confirmation).
+  function confirmButton(label, confirmLabel, action, className = "btn danger small") {
+    let armed = false;
+    let timer = null;
+    const button = h("button", {
+      type: "button",
+      class: className,
+      onclick: async () => {
+        if (!armed) {
+          armed = true;
+          button.textContent = confirmLabel;
+          button.classList.add("armed");
+          timer = setTimeout(() => {
+            armed = false;
+            button.textContent = label;
+            button.classList.remove("armed");
+          }, 3500);
+          return;
+        }
+        clearTimeout(timer);
+        button.disabled = true;
+        try {
+          await action();
+        } finally {
+          button.disabled = false;
+        }
+      },
+    }, label);
+    return button;
+  }
+
+  // -------------------------------------------------------------------------
+  // Cache local et file d'attente hors ligne
+  // -------------------------------------------------------------------------
+
+  function saveCache() {
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify({ syncedAt: state.syncedAt, data: state.data }));
+    } catch {
+      // Stockage plein ou indisponible : l'app fonctionne sans cache.
+    }
+  }
+
+  function loadCache() {
+    try {
+      const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+      if (cached && cached.data) {
+        state.data = { ...emptyData(), ...cached.data };
+        state.syncedAt = cached.syncedAt;
+      }
+    } catch {
+      // Cache illisible : ignoré.
+    }
+  }
+
+  function readQueue() {
+    try {
+      return JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]");
+    } catch {
+      return [];
+    }
+  }
+
+  function writeQueue(queue) {
+    try {
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
+    } catch {
+      // Ignoré.
+    }
+  }
+
+  async function flushQueue() {
+    const queue = readQueue();
+    if (!queue.length || !navigator.onLine || !state.session) return;
+    const remaining = [];
+    for (const item of queue) {
+      const { error } = await sb.from("memory_items").insert(item);
+      if (error) remaining.push(item);
+    }
+    writeQueue(remaining);
+    if (remaining.length < queue.length) toast(`${queue.length - remaining.length} note(s) hors ligne envoyée(s)`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Données
+  // -------------------------------------------------------------------------
+
+  async function loadAll() {
+    if (!state.session) return;
+    state.loading = true;
+    render();
+    try {
+      await flushQueue();
+      const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+      const results = await Promise.all([
+        sb.from("profiles").select("*").maybeSingle(),
+        sb.from("projects").select("*").order("position").order("name"),
+        sb.from("tasks").select("*").order("created_at", { ascending: false }).limit(500),
+        sb.from("memory_items").select("*").order("created_at", { ascending: false }).limit(500),
+        sb.from("events").select("*").gte("starts_at", since).order("starts_at").limit(200),
+        sb.from("briefings").select("*").order("briefing_date", { ascending: false }).order("version", { ascending: false }).limit(1).maybeSingle(),
+        sb.from("widget_tokens").select("id, label, created_at, last_used_at, revoked_at").order("created_at", { ascending: false }),
+      ]);
+      const failed = results.find((result) => result.error);
+      if (failed) throw failed.error;
+      const [profile, projects, tasks, memory, events, briefing, tokens] = results.map((result) => result.data);
+      state.data = { profile, projects: projects || [], tasks: tasks || [], memory: memory || [], events: events || [], briefing, tokens: tokens || [] };
+      state.syncedAt = new Date().toISOString();
+      state.offline = false;
+      saveCache();
+    } catch (error) {
+      state.offline = !navigator.onLine;
+      toast(errorText(error), "error");
+    } finally {
+      state.loading = false;
+      render();
+    }
+  }
+
+  async function addMemory({ content, category, review_on, origin }) {
+    const row = { content, category: category || null, review_on: review_on || null, origin: origin || "saisie" };
+    if (!navigator.onLine) {
+      const queue = readQueue();
+      queue.push(row);
+      writeQueue(queue);
+      state.data.memory.unshift({ ...row, id: `local-${Date.now()}`, status: "inbox", created_at: new Date().toISOString(), pending: true });
+      toast("Hors ligne : la note sera envoyée au retour du réseau.");
+      render();
+      return;
+    }
+    const data = await run(sb.from("memory_items").insert(row).select().single(), "Ajouté à la mémoire");
+    state.data.memory.unshift(data);
+    saveCache();
+    render();
+  }
+
+  async function updateMemory(id, patch, success) {
+    const data = await run(sb.from("memory_items").update(patch).eq("id", id).select().single(), success);
+    state.data.memory = state.data.memory.map((item) => (item.id === id ? data : item));
+    saveCache();
+    render();
+  }
+
+  async function deleteMemory(id) {
+    await run(sb.from("memory_items").delete().eq("id", id), "Note supprimée");
+    state.data.memory = state.data.memory.filter((item) => item.id !== id);
+    saveCache();
+    render();
+  }
+
+  async function convertMemoryToTask(item) {
+    const task = await run(
+      sb
+        .from("tasks")
+        .insert({
+          title: item.content.slice(0, 500),
+          priority: 2,
+          due_at: item.review_on ? localIso(item.review_on, "18:00") : null,
+          category: item.category ? CATEGORY_LABEL[item.category] : null,
+          origin_memory_id: item.id,
+        })
+        .select()
+        .single(),
+    );
+    state.data.tasks.unshift(task);
+    await updateMemory(item.id, { status: "converted", converted_task_id: task.id }, "Transformée en tâche");
+  }
+
+  async function saveTask(values, id) {
+    if (id) {
+      const data = await run(sb.from("tasks").update(values).eq("id", id).select().single(), "Tâche enregistrée");
+      state.data.tasks = state.data.tasks.map((task) => (task.id === id ? data : task));
+    } else {
+      const data = await run(sb.from("tasks").insert(values).select().single(), "Tâche ajoutée");
+      state.data.tasks.unshift(data);
+    }
+    saveCache();
+    render();
+  }
+
+  async function toggleTask(task) {
+    const done = task.status !== "done";
+    await saveTask({ status: done ? "done" : "todo", completed_at: done ? new Date().toISOString() : null }, task.id);
+  }
+
+  async function deleteTask(id) {
+    await run(sb.from("tasks").delete().eq("id", id), "Tâche supprimée");
+    state.data.tasks = state.data.tasks.filter((task) => task.id !== id);
+    saveCache();
+    render();
+  }
+
+  async function addEvent(values) {
+    const data = await run(sb.from("events").insert(values).select().single(), "Rendez-vous ajouté");
+    state.data.events = [...state.data.events, data].sort((a, b) => a.starts_at.localeCompare(b.starts_at));
+    saveCache();
+    render();
+  }
+
+  async function deleteEvent(id) {
+    await run(sb.from("events").delete().eq("id", id), "Rendez-vous supprimé");
+    state.data.events = state.data.events.filter((event) => event.id !== id);
+    saveCache();
+    render();
+  }
+
+  async function addProject(name, color) {
+    const position = Math.max(0, ...state.data.projects.map((project) => project.position || 0)) + 1;
+    const data = await run(sb.from("projects").insert({ name, color, position }).select().single(), "Projet créé");
+    state.data.projects.push(data);
+    saveCache();
+    render();
+  }
+
+  async function updateProject(id, patch, success) {
+    const data = await run(sb.from("projects").update(patch).eq("id", id).select().single(), success);
+    state.data.projects = state.data.projects.map((project) => (project.id === id ? data : project));
+    saveCache();
+    render();
+  }
+
+  async function createWidgetToken() {
+    const token = await run(sb.rpc("create_widget_token", { p_label: "iPhone" }));
+    state.ui.newToken = token;
+    const tokens = await run(sb.from("widget_tokens").select("id, label, created_at, last_used_at, revoked_at").order("created_at", { ascending: false }));
+    state.data.tokens = tokens || [];
+    render();
+  }
+
+  async function revokeToken(id) {
+    await run(sb.from("widget_tokens").update({ revoked_at: new Date().toISOString() }).eq("id", id), "Jeton révoqué");
+    state.data.tokens = state.data.tokens.map((token) => (token.id === id ? { ...token, revoked_at: new Date().toISOString() } : token));
+    render();
+  }
+
+  async function exportData() {
+    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings"];
+    const results = await Promise.all(tables.map((table) => sb.from(table).select("*")));
+    const failed = results.find((result) => result.error);
+    if (failed) {
+      toast(errorText(failed.error), "error");
+      return;
+    }
+    const payload = { exported_at: new Date().toISOString(), application: `J.A.R.V.I.S. ${VERSION}` };
+    tables.forEach((table, i) => {
+      payload[table] = results[i].data;
+    });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const link = h("a", { href: URL.createObjectURL(blob), download: `jarvis-export-${todayYmd()}.json` });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    toast("Export prêt");
+  }
+
+  // -------------------------------------------------------------------------
+  // Navigation
+  // -------------------------------------------------------------------------
+
+  function currentRoute() {
+    const raw = decodeURIComponent(location.hash.replace(/^#/, "")) || "aujourdhui";
+    const route = ALIASES[raw] || raw;
+    if (TABS.some((tab) => tab.id === route) || SUBVIEWS[route]) return route;
+    return "aujourdhui";
+  }
+
+  function go(route) {
+    if (location.hash !== `#${route}`) location.hash = route;
+    else render();
+  }
+
+  // -------------------------------------------------------------------------
+  // Éléments communs
+  // -------------------------------------------------------------------------
+
+  function syncLine() {
+    if (state.loading) return h("p", { class: "sync" }, "Synchronisation…");
+    if (!state.syncedAt) return h("p", { class: "sync" }, "Pas encore synchronisé");
+    const when = fmtTime(state.syncedAt);
+    if (state.offline) return h("p", { class: "sync warn" }, `Hors ligne · données de ${when}`);
+    return h("p", { class: "sync" }, `Synchronisé à ${when}`);
+  }
+
+  function header(title, subtitle) {
+    return h("header", { class: "top" },
+      h("div", { class: "top-row" },
+        h("span", { class: "logo" }, "J.A.R.V.I.S."),
+        h("button", { type: "button", class: "icon-btn", "aria-label": "Actualiser", onclick: () => loadAll() }, icon("refresh", 20)),
+      ),
+      h("h1", null, title),
+      subtitle ? h("p", { class: "subtitle" }, subtitle) : null,
+      syncLine(),
+    );
+  }
+
+  function tabBar(active) {
+    const tabActive = SUBVIEWS[active] || active;
+    return h("nav", { class: "tabs", "aria-label": "Rubriques" },
+      TABS.map((tab) =>
+        h("a", { href: `#${tab.id}`, class: `tab${tab.id === tabActive ? " active" : ""}`, "aria-current": tab.id === tabActive ? "page" : null },
+          icon(tab.icon), h("span", null, tab.label)),
+      ),
+    );
+  }
+
+  function card(title, meta, ...children) {
+    return h("section", { class: "card" },
+      title ? h("div", { class: "card-head" }, h("h2", null, title), meta ? h("span", { class: "meta" }, meta) : null) : null,
+      children,
+    );
+  }
+
+  function empty(text) {
+    return h("p", { class: "empty" }, text);
+  }
+
+  function segmented(options, value, onChange) {
+    return h("div", { class: "segmented", role: "tablist" },
+      options.map(([key, label]) =>
+        h("button", { type: "button", role: "tab", "aria-selected": key === value ? "true" : "false", class: key === value ? "on" : "", onclick: () => onChange(key) }, label),
+      ),
+    );
+  }
+
+  function field(label, control, hint) {
+    return h("label", { class: "field" }, h("span", { class: "field-label" }, label), control, hint ? h("span", { class: "hint" }, hint) : null);
+  }
+
+  function projectOptions(selected) {
+    return [
+      h("option", { value: "", selected: !selected }, "Aucun projet"),
+      ...state.data.projects
+        .filter((project) => !project.archived || project.id === selected)
+        .map((project) => h("option", { value: String(project.id), selected: project.id === selected }, project.name)),
+    ];
+  }
+
+  function categoryOptions(selected) {
+    return [
+      h("option", { value: "", selected: !selected }, "Sans catégorie"),
+      ...CATEGORIES.map(([key, label]) => h("option", { value: key, selected: key === selected }, label)),
+    ];
+  }
+
+  function dot(color) {
+    const el = h("span", { class: "dot" });
+    el.style.background = color;
+    return el;
+  }
+
+  // -------------------------------------------------------------------------
+  // Saisie rapide (Mémoire)
+  // -------------------------------------------------------------------------
+
+  function quickCapture({ compact = false } = {}) {
+    let reviewChoice = "";
+    let origin = "saisie";
+    const textarea = h("textarea", {
+      rows: compact ? 2 : 3,
+      maxlength: 5000,
+      placeholder: "Une idée, un rappel, une chose à ne pas oublier…",
+      "aria-label": "Nouvelle note",
+      oninput: () => {
+        textarea.style.height = "auto";
+        textarea.style.height = `${Math.min(textarea.scrollHeight, 220)}px`;
+      },
+    });
+    const category = h("select", { "aria-label": "Catégorie" }, categoryOptions(""));
+    const dateInput = h("input", { type: "date", class: "hidden", "aria-label": "Date de consultation", min: todayYmd() });
+    const reviewButtons = [
+      ["", "Sans date"],
+      [todayYmd(), "Aujourd'hui"],
+      [offsetYmd(1), "Demain"],
+      ["custom", "Date…"],
+    ].map(([value, label]) => {
+      const button = h("button", { type: "button", class: value === "" ? "chip on" : "chip" }, label);
+      button.addEventListener("click", () => {
+        reviewChoice = value;
+        for (const other of reviewButtons) other.classList.toggle("on", other === button);
+        dateInput.classList.toggle("hidden", value !== "custom");
+        if (value === "custom") dateInput.focus();
+      });
+      return button;
+    });
+
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const micButton = Recognition
+      ? h("button", {
+          type: "button",
+          class: "icon-btn",
+          "aria-label": "Dicter",
+          onclick: () => {
+            const recognition = new Recognition();
+            recognition.lang = "fr-FR";
+            recognition.interimResults = false;
+            recognition.onresult = (event) => {
+              const transcript = Array.from(event.results).map((result) => result[0].transcript).join(" ");
+              textarea.value = `${textarea.value ? `${textarea.value} ` : ""}${transcript}`.trim();
+              origin = "dictee";
+              textarea.dispatchEvent(new Event("input"));
+            };
+            recognition.onerror = () => toast("Dictée indisponible : utilisez le micro du clavier.", "error");
+            recognition.start();
+            toast("Parlez…");
+          },
+        }, icon("mic", 20))
+      : null;
+
+    const form = h("form", {
+      class: "capture",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const content = textarea.value.trim();
+        if (!content) {
+          textarea.focus();
+          return;
+        }
+        const review_on = reviewChoice === "custom" ? dateInput.value || null : reviewChoice || null;
+        const submit = form.querySelector("button[type=submit]");
+        submit.disabled = true;
+        try {
+          await addMemory({ content, category: category.value || null, review_on, origin });
+        } finally {
+          submit.disabled = false;
+        }
+      },
+    },
+      h("div", { class: "capture-row" }, textarea, micButton),
+      compact ? null : h("div", { class: "chips" }, reviewButtons, dateInput),
+      compact ? null : field("Catégorie (facultative)", category),
+      h("div", { class: "capture-actions" },
+        h("span", { class: "hint" }, compact ? "" : "Astuce : le micro du clavier permet aussi de dicter."),
+        h("button", { type: "submit", class: "btn primary" }, "Ajouter"),
+      ),
+    );
+    return form;
+  }
+
+  // -------------------------------------------------------------------------
+  // Vues
+  // -------------------------------------------------------------------------
+
+  function memoryRow(item, { actions = true } = {}) {
+    const meta = [
+      item.category ? CATEGORY_LABEL[item.category] : null,
+      `Ajoutée le ${fmtDayMonth(item.created_at)}`,
+      item.review_on ? `À revoir : ${dayLabel(item.review_on).toLowerCase()}` : null,
+      item.pending ? "En attente de réseau" : null,
+    ].filter(Boolean).join(" · ");
+    return h("li", { class: "row" },
+      h("button", { type: "button", class: "row-main", onclick: actions && !item.pending ? () => openSheet("memory", item.id) : null },
+        h("span", { class: "row-title" }, item.content),
+        h("span", { class: "row-meta" }, meta),
+      ),
+    );
+  }
+
+  function taskRow(task) {
+    const project = task.project_id ? projectById(task.project_id) : null;
+    const overdue = isOverdue(task);
+    const meta = [
+      project ? project.name : null,
+      task.due_at ? (overdue ? `En retard · ${fmtDayMonth(task.due_at)}` : `Échéance ${fmtDayMonth(task.due_at)}`) : null,
+      task.priority === 1 ? "Priorité haute" : null,
+      task.category,
+    ].filter(Boolean).join(" · ");
+    const box = h("button", {
+      type: "button",
+      class: `check${task.status === "done" ? " done" : ""}${task.priority === 1 ? " high" : ""}`,
+      "aria-label": task.status === "done" ? "Marquer à faire" : "Marquer terminée",
+      onclick: () => toggleTask(task),
+    }, task.status === "done" ? "✓" : "");
+    return h("li", { class: `row task${task.status === "done" ? " is-done" : ""}` },
+      box,
+      h("button", { type: "button", class: "row-main", onclick: () => openSheet("task", task.id) },
+        h("span", { class: "row-title" }, task.title),
+        meta ? h("span", { class: `row-meta${overdue ? " overdue" : ""}` }, meta) : null,
+      ),
+    );
+  }
+
+  function eventRow(event) {
+    return h("li", { class: "row event" },
+      h("span", { class: "time" }, event.all_day ? "Journée" : fmtTime(event.starts_at)),
+      h("span", { class: "row-main static" },
+        h("span", { class: "row-title" }, event.title),
+        event.location || event.ends_at
+          ? h("span", { class: "row-meta" }, [event.ends_at ? `Jusqu'à ${fmtTime(event.ends_at)}` : null, event.location].filter(Boolean).join(" · "))
+          : null,
+      ),
+      event.source === "manuel" ? confirmButton("Supprimer", "Confirmer", () => deleteEvent(event.id), "btn ghost small") : null,
+    );
+  }
+
+  function viewToday() {
+    const today = todayYmd();
+    const due = state.data.memory.filter((item) => item.status === "inbox" && item.review_on && item.review_on <= today);
+    const open = state.data.tasks.filter((task) => task.status !== "done").sort(sortTasks);
+    const overdue = open.filter(isOverdue).length;
+    const upcoming = state.data.events.filter((event) => Date.parse(event.starts_at) >= Date.now() - 15 * 60000).slice(0, 4);
+    const briefing = state.data.briefing;
+
+    return h("main", null,
+      header(fmtLongDate(new Date())),
+      card(null, null, quickCapture({ compact: true })),
+      h("section", { class: "card briefing" },
+        h("div", { class: "card-head" }, h("h2", null, "Briefing"), briefing ? h("span", { class: "meta" }, `Préparé à ${fmtTime(briefing.generated_at)}`) : null),
+        briefing && briefing.headline
+          ? [h("p", { class: "lead" }, briefing.headline), h("ul", { class: "points" }, (briefing.points || []).map((point) => h("li", null, String(point))))]
+          : h("p", { class: "muted" }, "Le briefing automatique de 07h00 arrivera avec les intégrations (Phase 5)."),
+      ),
+      card("À revoir aujourd'hui", due.length ? `${due.length}` : null,
+        due.length ? h("ul", { class: "list" }, due.map((item) => memoryRow(item))) : empty("Rien à revoir aujourd'hui."),
+      ),
+      card("Priorités", open.length ? `${open.length} en cours${overdue ? ` · ${overdue} en retard` : ""}` : null,
+        open.length ? h("ul", { class: "list" }, open.slice(0, 3).map(taskRow)) : empty("Aucune tâche en cours."),
+        open.length > 3 ? h("a", { class: "more", href: "#taches" }, "Toutes les tâches") : null,
+      ),
+      card("Prochains rendez-vous", null,
+        upcoming.length ? h("ul", { class: "list" }, upcoming.map((event) => {
+          const row = eventRow(event);
+          const dayYmd = ymd(new Date(event.starts_at));
+          if (dayYmd !== today) row.querySelector(".time").textContent = `${dayLabel(dayYmd).split(" ")[0]} ${fmtTime(event.starts_at)}`;
+          return row;
+        })) : empty("Aucun rendez-vous à venir."),
+      ),
+      card("Sources", null,
+        h("ul", { class: "sources" },
+          ["Météo", "Marchés", "Gmail", "Google Calendar"].map((name) => h("li", null, h("span", null, name), h("span", { class: "muted" }, "Pas encore connecté"))),
+        ),
+      ),
+    );
+  }
+
+  function viewMemory() {
+    const filter = state.ui.memoryFilter;
+    const items = state.data.memory.filter((item) => {
+      if (filter === "archived") return item.status === "archived";
+      if (filter === "review") return item.status === "inbox" && item.review_on;
+      return item.status === "inbox";
+    });
+    if (filter === "review") items.sort((a, b) => a.review_on.localeCompare(b.review_on));
+    return h("main", null,
+      header("Mémoire", "Tout ce qui ne doit pas forcément devenir une tâche."),
+      card(null, null, quickCapture()),
+      segmented([["inbox", "Boîte"], ["review", "À revoir"], ["archived", "Archives"]], filter, (value) => {
+        state.ui.memoryFilter = value;
+        render();
+      }),
+      card(null, null, items.length ? h("ul", { class: "list" }, items.map((item) => memoryRow(item))) : empty(filter === "archived" ? "Aucune note archivée." : "Aucune note pour l'instant.")),
+    );
+  }
+
+  function taskForm(task, onDone) {
+    const title = h("input", { type: "text", required: true, maxlength: 500, value: task ? task.title : "", placeholder: "Intitulé de la tâche", "aria-label": "Intitulé" });
+    const project = h("select", { "aria-label": "Projet" }, projectOptions(task ? task.project_id : null));
+    let priority = task ? task.priority : 2;
+    const priorityControl = segmented([[1, "Haute"], [2, "Normale"], [3, "Basse"]], priority, () => {});
+    priorityControl.querySelectorAll("button").forEach((button, i) => {
+      button.addEventListener("click", () => {
+        priority = i + 1;
+        priorityControl.querySelectorAll("button").forEach((other, j) => {
+          other.classList.toggle("on", j === i);
+          other.setAttribute("aria-selected", j === i ? "true" : "false");
+        });
+      });
+    });
+    const due = h("input", { type: "date", value: task && task.due_at ? ymd(new Date(task.due_at)) : "", "aria-label": "Échéance" });
+    const category = h("input", { type: "text", maxlength: 60, value: task && task.category ? task.category : "", placeholder: "Facultative", "aria-label": "Catégorie" });
+    const form = h("form", {
+      class: "form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const values = {
+          title: title.value.trim(),
+          project_id: project.value ? Number(project.value) : null,
+          priority,
+          due_at: due.value ? localIso(due.value, "18:00") : null,
+          category: category.value.trim() || null,
+        };
+        if (!values.title) return;
+        await saveTask(values, task ? task.id : null);
+        if (onDone) onDone();
+        else form.reset();
+      },
+    },
+      field("Tâche", title),
+      field("Projet", project),
+      field("Priorité", priorityControl),
+      h("div", { class: "grid2" }, field("Échéance", due), field("Catégorie", category)),
+      h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, task ? "Enregistrer" : "Ajouter la tâche")),
+    );
+    return form;
+  }
+
+  function viewTasks() {
+    const { taskFilter, taskProject } = state.ui;
+    let tasks = state.data.tasks.filter((task) => (taskFilter === "done" ? task.status === "done" : task.status !== "done"));
+    if (taskProject !== "all") tasks = tasks.filter((task) => String(task.project_id || "none") === taskProject);
+    tasks.sort(taskFilter === "done" ? (a, b) => String(b.completed_at).localeCompare(String(a.completed_at)) : sortTasks);
+    const groups = taskFilter === "done" ? [["", tasks]] : [1, 2, 3].map((p) => [PRIORITY_LABEL[p], tasks.filter((task) => task.priority === p)]).filter(([, list]) => list.length);
+    const projectChips = [["all", "Tous"], ...state.data.projects.filter((p) => !p.archived).map((p) => [String(p.id), p.name]), ["none", "Sans projet"]];
+
+    return h("main", null,
+      header("Tâches"),
+      h("details", { class: "card add" }, h("summary", null, icon("plus", 18), "Nouvelle tâche"), taskForm(null)),
+      segmented([["open", "À faire"], ["done", "Terminées"]], taskFilter, (value) => {
+        state.ui.taskFilter = value;
+        render();
+      }),
+      h("div", { class: "chips scroll" }, projectChips.map(([key, label]) =>
+        h("button", { type: "button", class: `chip${key === taskProject ? " on" : ""}`, onclick: () => { state.ui.taskProject = key; render(); } }, label))),
+      tasks.length
+        ? groups.map(([label, list]) => card(label ? `Priorité ${label.toLowerCase()}` : null, label ? String(list.length) : null, h("ul", { class: "list" }, list.map(taskRow))))
+        : card(null, null, empty(taskFilter === "done" ? "Aucune tâche terminée." : "Aucune tâche en cours.")),
+    );
+  }
+
+  function viewAgenda() {
+    const groups = new Map();
+    for (const event of state.data.events.filter((e) => Date.parse(e.starts_at) >= Date.now() - 12 * 3600 * 1000)) {
+      const key = ymd(new Date(event.starts_at));
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(event);
+    }
+    const date = h("input", { type: "date", required: true, value: todayYmd(), "aria-label": "Date" });
+    const start = h("input", { type: "time", value: "09:00", "aria-label": "Début" });
+    const end = h("input", { type: "time", "aria-label": "Fin" });
+    const title = h("input", { type: "text", required: true, maxlength: 500, placeholder: "Rendez-vous", "aria-label": "Intitulé" });
+    const place = h("input", { type: "text", maxlength: 500, placeholder: "Facultatif", "aria-label": "Lieu" });
+    const allDay = h("input", { type: "checkbox", "aria-label": "Toute la journée" });
+    const form = h("form", {
+      class: "form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        if (!title.value.trim() || !date.value) return;
+        const startsAt = localIso(date.value, allDay.checked ? "00:00" : start.value || "09:00");
+        let endsAt = null;
+        if (!allDay.checked && end.value) {
+          endsAt = localIso(date.value, end.value);
+          if (endsAt < startsAt) {
+            toast("La fin doit suivre le début.", "error");
+            return;
+          }
+        }
+        await addEvent({ title: title.value.trim(), location: place.value.trim() || null, starts_at: startsAt, ends_at: endsAt, all_day: allDay.checked });
+        form.reset();
+        date.value = todayYmd();
+        start.value = "09:00";
+      },
+    },
+      field("Rendez-vous", title),
+      h("div", { class: "grid3" }, field("Date", date), field("Début", start), field("Fin", end)),
+      field("Lieu", place),
+      h("label", { class: "inline" }, allDay, " Toute la journée"),
+      h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, "Ajouter")),
+    );
+
+    return h("main", null,
+      header("Agenda", "Rendez-vous saisis ici ; Google Calendar s'ajoutera en Phase 5."),
+      h("details", { class: "card add" }, h("summary", null, icon("plus", 18), "Nouveau rendez-vous"), form),
+      groups.size
+        ? Array.from(groups.entries()).map(([day, events]) => card(dayLabel(day), String(events.length), h("ul", { class: "list" }, events.map(eventRow))))
+        : card(null, null, empty("Aucun rendez-vous à venir.")),
+    );
+  }
+
+  function viewMore() {
+    const entries = [
+      ["projets", "Projets", `${state.data.projects.filter((p) => !p.archived).length} actifs`],
+      ["marches", "Marchés", "Pas encore connectés"],
+      ["reglages", "Réglages", "Widget, export, compte"],
+    ];
+    return h("main", null,
+      header("Plus"),
+      card(null, null, h("ul", { class: "list nav-list" }, entries.map(([route, label, meta]) =>
+        h("li", null, h("a", { class: "row-link", href: `#${route}` }, h("span", null, h("span", { class: "row-title" }, label), h("span", { class: "row-meta" }, meta)), icon("chevron", 18)))))),
+    );
+  }
+
+  function viewProjects() {
+    const name = h("input", { type: "text", required: true, maxlength: 120, placeholder: "Nom du projet", "aria-label": "Nom du projet" });
+    let color = PROJECT_COLORS[state.data.projects.length % PROJECT_COLORS.length];
+    const swatches = h("div", { class: "swatches" }, PROJECT_COLORS.map((value) => {
+      const swatch = h("button", { type: "button", class: `swatch${value === color ? " on" : ""}`, "aria-label": `Couleur ${value}` });
+      swatch.style.background = value;
+      swatch.addEventListener("click", () => {
+        color = value;
+        swatches.querySelectorAll(".swatch").forEach((other) => other.classList.toggle("on", other === swatch));
+      });
+      return swatch;
+    }));
+    const form = h("form", {
+      class: "form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const value = name.value.trim();
+        if (!value) return;
+        if (state.data.projects.some((p) => p.name.toLowerCase() === value.toLowerCase())) {
+          toast("Ce projet existe déjà.", "error");
+          return;
+        }
+        await addProject(value, color);
+      },
+    }, field("Nouveau projet", name), field("Couleur", swatches), h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, "Créer")));
+
+    const rows = state.data.projects.map((project) => {
+      const open = state.data.tasks.filter((task) => task.project_id === project.id && task.status !== "done").length;
+      return h("li", { class: `row${project.archived ? " is-done" : ""}` },
+        dot(project.color),
+        h("span", { class: "row-main static" }, h("span", { class: "row-title" }, project.name), h("span", { class: "row-meta" }, project.archived ? "Archivé" : `${open} tâche${open > 1 ? "s" : ""} en cours`)),
+        h("button", { type: "button", class: "btn ghost small", onclick: () => updateProject(project.id, { archived: !project.archived }, project.archived ? "Projet réactivé" : "Projet archivé") }, project.archived ? "Réactiver" : "Archiver"),
+      );
+    });
+
+    return h("main", null,
+      header("Projets"),
+      h("p", { class: "back" }, h("a", { href: "#plus" }, "‹ Plus")),
+      card(null, null, h("ul", { class: "list" }, rows)),
+      h("details", { class: "card add" }, h("summary", null, icon("plus", 18), "Nouveau projet"), form),
+    );
+  }
+
+  function viewMarkets() {
+    return h("main", null,
+      header("Marchés"),
+      h("p", { class: "back" }, h("a", { href: "#plus" }, "‹ Plus")),
+      card(null, null, h("p", { class: "muted" }, "Les cotations (crypto, indices, actions, matières premières) arriveront en Phase 4, chacune avec sa source et son heure. Aucune donnée n'est affichée d'ici là.")),
+    );
+  }
+
+  function viewSettings() {
+    const user = state.session && state.session.user;
+    const tokens = state.data.tokens;
+    return h("main", null,
+      header("Réglages"),
+      h("p", { class: "back" }, h("a", { href: "#plus" }, "‹ Plus")),
+      card("Compte", null,
+        h("p", null, user ? user.email : ""),
+        h("p", { class: "muted small" }, `Fuseau : ${(state.data.profile && state.data.profile.timezone) || "Europe/Paris"}`),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", class: "btn ghost", onclick: () => openSheet("password") }, "Changer le mot de passe"),
+          h("button", { type: "button", class: "btn ghost", onclick: signOut }, "Se déconnecter"),
+        ),
+      ),
+      card("Jeton du widget", null,
+        h("p", { class: "muted small" }, "Le widget Scriptable lit vos données avec ce jeton. Créez-en un nouveau si vous changez de téléphone, puis révoquez l'ancien."),
+        state.ui.newToken
+          ? h("div", { class: "token-box" },
+              h("p", { class: "small" }, "Nouveau jeton, affiché une seule fois :"),
+              h("code", null, state.ui.newToken),
+              h("div", { class: "form-actions" },
+                h("button", { type: "button", class: "btn primary small", onclick: async () => { try { await navigator.clipboard.writeText(state.ui.newToken); toast("Jeton copié"); } catch { toast("Copie impossible : sélectionnez le texte.", "error"); } } }, "Copier"),
+                h("button", { type: "button", class: "btn ghost small", onclick: () => { state.ui.newToken = null; render(); } }, "J'ai noté le jeton"),
+              ),
+            )
+          : null,
+        h("ul", { class: "list" }, tokens.map((token) =>
+          h("li", { class: `row${token.revoked_at ? " is-done" : ""}` },
+            h("span", { class: "row-main static" },
+              h("span", { class: "row-title" }, token.label),
+              h("span", { class: "row-meta" }, [
+                `Créé le ${fmtDayMonth(token.created_at)}`,
+                token.last_used_at ? `utilisé le ${fmtDayMonth(token.last_used_at)} à ${fmtTime(token.last_used_at)}` : "jamais utilisé",
+                token.revoked_at ? "révoqué" : null,
+              ].filter(Boolean).join(" · ")),
+            ),
+            token.revoked_at ? null : confirmButton("Révoquer", "Confirmer", () => revokeToken(token.id)),
+          ))),
+        h("div", { class: "form-actions" }, h("button", { type: "button", class: "btn ghost", onclick: createWidgetToken }, "Créer un nouveau jeton")),
+      ),
+      card("Vos données", null,
+        h("p", { class: "muted small" }, "Export complet au format JSON : profil, projets, tâches, mémoire, agenda, briefings."),
+        h("div", { class: "form-actions" }, h("button", { type: "button", class: "btn ghost", onclick: exportData }, "Exporter mes données")),
+      ),
+      h("p", { class: "version" }, `J.A.R.V.I.S. web ${VERSION}`),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Fiches de modification (note, tâche)
+  // -------------------------------------------------------------------------
+
+  function openSheet(type, id) {
+    state.ui.sheet = { type, id };
+    render();
+  }
+
+  function closeSheet() {
+    state.ui.sheet = null;
+    render();
+  }
+
+  function sheet() {
+    const current = state.ui.sheet;
+    if (!current) return null;
+    let body = null;
+    let title = "";
+    if (current.type === "memory") {
+      const item = state.data.memory.find((m) => m.id === current.id);
+      if (!item) return null;
+      title = "Note";
+      const content = h("textarea", { rows: 5, maxlength: 5000, value: item.content, "aria-label": "Texte" });
+      const category = h("select", { "aria-label": "Catégorie" }, categoryOptions(item.category));
+      const review = h("input", { type: "date", value: item.review_on || "", "aria-label": "Date de consultation" });
+      body = h("form", {
+        class: "form",
+        onsubmit: async (event) => {
+          event.preventDefault();
+          const text = content.value.trim();
+          if (!text) return;
+          await updateMemory(item.id, { content: text, category: category.value || null, review_on: review.value || null }, "Note enregistrée");
+          closeSheet();
+        },
+      },
+        field("Texte", content),
+        h("div", { class: "grid2" }, field("Catégorie", category), field("À revoir le", review)),
+        h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, "Enregistrer")),
+        h("div", { class: "sheet-actions" },
+          item.status === "converted"
+            ? h("p", { class: "muted small" }, "Déjà transformée en tâche.")
+            : h("button", { type: "button", class: "btn ghost", onclick: async () => { await convertMemoryToTask(item); closeSheet(); } }, "Transformer en tâche"),
+          item.status === "archived"
+            ? h("button", { type: "button", class: "btn ghost", onclick: async () => { await updateMemory(item.id, { status: "inbox" }, "Note restaurée"); closeSheet(); } }, "Restaurer")
+            : h("button", { type: "button", class: "btn ghost", onclick: async () => { await updateMemory(item.id, { status: "archived" }, "Note archivée"); closeSheet(); } }, "Archiver"),
+          confirmButton("Supprimer", "Confirmer la suppression", async () => { await deleteMemory(item.id); closeSheet(); }),
+        ),
+      );
+    } else if (current.type === "password") {
+      title = "Mot de passe";
+      body = passwordForm("Changer le mot de passe", () => { closeSheet(); toast("Mot de passe changé"); });
+    } else if (current.type === "task") {
+      const task = state.data.tasks.find((t) => t.id === current.id);
+      if (!task) return null;
+      title = "Tâche";
+      body = h("div", null,
+        taskForm(task, closeSheet),
+        h("div", { class: "sheet-actions" },
+          h("button", { type: "button", class: "btn ghost", onclick: async () => { await toggleTask(task); closeSheet(); } }, task.status === "done" ? "Remettre à faire" : "Marquer terminée"),
+          confirmButton("Supprimer", "Confirmer la suppression", async () => { await deleteTask(task.id); closeSheet(); }),
+        ),
+      );
+    }
+    return h("div", { class: "sheet-backdrop", onclick: (event) => { if (event.target === event.currentTarget) closeSheet(); } },
+      h("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": title },
+        h("div", { class: "sheet-head" }, h("h2", null, title), h("button", { type: "button", class: "btn ghost small", onclick: closeSheet }, "Fermer")),
+        body,
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Connexion : email et mot de passe. Premier mot de passe (ou oubli) par lien email.
+  // -------------------------------------------------------------------------
+
+  function appUrl() {
+    return location.origin + location.pathname;
+  }
+
+  function isStandalone() {
+    return window.navigator.standalone === true || (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+  }
+
+  // Le lien reçu par email revient sur l'app avec la session (ou une erreur) dans l'URL.
+  function takeAuthRedirect() {
+    const hash = location.hash.replace(/^#/, "");
+    const search = location.search.replace(/^\?/, "");
+    const pick = (raw) => (/(^|&)(access_token|error_code|error_description)=/.test(raw) ? Object.fromEntries(new URLSearchParams(raw)) : null);
+    const found = pick(hash) || pick(search);
+    if (found) history.replaceState(null, "", location.pathname + "#aujourdhui");
+    return found;
+  }
+
+  function loginShell(...children) {
+    return h("main", { class: "login" },
+      h("div", { class: "login-brand" }, h("span", { class: "logo big" }, "J.A.R.V.I.S."), h("p", { class: "muted" }, "Personal Intelligence System")),
+      ...children,
+    );
+  }
+
+  function emailInput() {
+    return h("input", { type: "email", required: true, autocomplete: "username", inputmode: "email", value: state.ui.loginEmail, placeholder: "vous@exemple.fr", "aria-label": "Adresse email" });
+  }
+
+  function setLoginStep(step) {
+    state.ui.loginStep = step;
+    state.ui.loginNotice = "";
+    render();
+  }
+
+  function viewLogin() {
+    const step = state.ui.loginStep;
+    const notice = state.ui.loginNotice ? h("p", { class: "notice" }, state.ui.loginNotice) : null;
+
+    if (step === "sent") {
+      return loginShell(card("Email envoyé", null,
+        h("p", null, `Si un compte existe pour ${state.ui.loginEmail}, un email vient de partir.`),
+        h("p", { class: "muted small" }, "Ouvrez le lien qu'il contient sur cet iPhone : Safari s'ouvrira pour vous laisser choisir votre mot de passe. L'email peut mettre une ou deux minutes à arriver ; regardez aussi dans les indésirables."),
+        h("div", { class: "form-actions" }, h("button", { type: "button", class: "btn ghost", onclick: () => setLoginStep("password") }, "Retour à la connexion")),
+      ));
+    }
+
+    const email = emailInput();
+
+    if (step === "reset") {
+      const form = h("form", {
+        class: "form",
+        onsubmit: async (event) => {
+          event.preventDefault();
+          const button = form.querySelector("button[type=submit]");
+          button.disabled = true;
+          try {
+            const value = email.value.trim().toLowerCase();
+            const { error } = await sb.auth.resetPasswordForEmail(value, { redirectTo: appUrl() });
+            if (error) throw error;
+            state.ui.loginEmail = value;
+            setLoginStep("sent");
+          } catch (error) {
+            toast(errorText(error), "error");
+          } finally {
+            button.disabled = false;
+          }
+        },
+      },
+        notice,
+        h("p", { class: "muted small" }, "Vous recevrez un lien par email pour choisir votre mot de passe."),
+        field("Adresse email", email),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", class: "btn ghost", onclick: () => setLoginStep("password") }, "Annuler"),
+          h("button", { type: "submit", class: "btn primary" }, "Recevoir le lien"),
+        ),
+      );
+      return loginShell(card("Première connexion", null, form));
+    }
+
+    const password = h("input", { type: "password", required: true, autocomplete: "current-password", placeholder: "Mot de passe", "aria-label": "Mot de passe" });
+    const form = h("form", {
+      class: "form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const button = form.querySelector("button[type=submit]");
+        button.disabled = true;
+        try {
+          const value = email.value.trim().toLowerCase();
+          state.ui.loginEmail = value;
+          const { error } = await sb.auth.signInWithPassword({ email: value, password: password.value });
+          if (error) throw error;
+        } catch (error) {
+          toast(errorText(error), "error");
+        } finally {
+          button.disabled = false;
+        }
+      },
+    },
+      notice,
+      field("Adresse email", email),
+      field("Mot de passe", password),
+      h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, "Se connecter")),
+      h("div", { class: "form-actions start" },
+        h("button", { type: "button", class: "btn link", onclick: () => { state.ui.loginEmail = email.value.trim().toLowerCase(); setLoginStep("reset"); } }, "Première connexion ou mot de passe oublié"),
+      ),
+    );
+    return loginShell(card("Connexion", null, form));
+  }
+
+  function passwordForm(submitLabel, onDone) {
+    const user = state.session && state.session.user;
+    const username = h("input", { type: "email", autocomplete: "username", value: (user && user.email) || "", hidden: true, readonly: true, tabindex: -1, "aria-hidden": "true" });
+    const first = h("input", { type: "password", required: true, autocomplete: "new-password", "aria-label": "Nouveau mot de passe" });
+    const second = h("input", { type: "password", required: true, autocomplete: "new-password", "aria-label": "Confirmation du mot de passe" });
+    const form = h("form", {
+      class: "form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        if (first.value.length < PASSWORD_MIN) return toast(`${PASSWORD_MIN} caractères minimum.`, "error");
+        if (first.value !== second.value) return toast("Les deux mots de passe ne correspondent pas.", "error");
+        const button = form.querySelector("button[type=submit]");
+        button.disabled = true;
+        try {
+          const { error } = await sb.auth.updateUser({ password: first.value });
+          if (error) throw error;
+          onDone();
+        } catch (error) {
+          toast(errorText(error), "error");
+        } finally {
+          button.disabled = false;
+        }
+      },
+    },
+      username,
+      field("Nouveau mot de passe", first),
+      field("Confirmation", second),
+      h("p", { class: "muted small" }, `${PASSWORD_MIN} caractères minimum. Le trousseau de l'iPhone peut en proposer un et le retenir pour vous.`),
+      h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, submitLabel)),
+    );
+    return form;
+  }
+
+  function viewPasswordSetup() {
+    if (state.ui.passwordSetup === "done") {
+      return loginShell(card("Mot de passe enregistré", null,
+        isStandalone()
+          ? h("p", null, "Vous êtes connecté.")
+          : [
+              h("p", null, "Ouvrez maintenant J.A.R.V.I.S. depuis l'écran d'accueil de l'iPhone et connectez-vous avec votre email et ce mot de passe."),
+              h("p", { class: "muted small" }, "Si l'icône n'est pas encore sur l'écran d'accueil : bouton Partager de Safari, puis « Sur l'écran d'accueil »."),
+            ],
+        h("div", { class: "form-actions" }, h("button", { type: "button", class: "btn ghost", onclick: () => { state.ui.passwordSetup = null; render(); loadAll(); } }, "Continuer ici")),
+      ));
+    }
+    return loginShell(card("Choisissez votre mot de passe", null,
+      h("p", { class: "muted small" }, "Il servira à vous connecter à J.A.R.V.I.S."),
+      passwordForm("Enregistrer", () => { state.ui.passwordSetup = "done"; render(); }),
+    ));
+  }
+
+  async function signOut() {
+    await sb.auth.signOut();
+    try {
+      localStorage.removeItem(CACHE_KEY);
+      localStorage.removeItem(QUEUE_KEY);
+    } catch {
+      // Ignoré.
+    }
+    state.data = emptyData();
+    state.syncedAt = null;
+    state.ui.loginStep = "password";
+    render();
+  }
+
+  // -------------------------------------------------------------------------
+  // Rendu et démarrage
+  // -------------------------------------------------------------------------
+
+  const VIEWS = {
+    aujourdhui: viewToday,
+    memoire: viewMemory,
+    taches: viewTasks,
+    agenda: viewAgenda,
+    plus: viewMore,
+    projets: viewProjects,
+    marches: viewMarkets,
+    reglages: viewSettings,
+  };
+
+  function render() {
+    const root = document.getElementById("app");
+    if (!state.session) {
+      root.replaceChildren(viewLogin());
+      return;
+    }
+    if (state.ui.passwordSetup) {
+      root.replaceChildren(viewPasswordSetup(), document.getElementById("toast") || document.createTextNode(""));
+      return;
+    }
+    const route = currentRoute();
+    const scroll = window.scrollY;
+    const sameRoute = root.dataset.route === route;
+    root.dataset.route = route;
+    root.replaceChildren(VIEWS[route](), tabBar(route), sheet() || document.createTextNode(""));
+    window.scrollTo(0, sameRoute ? scroll : 0);
+  }
+
+  async function start() {
+    loadCache();
+    const redirect = takeAuthRedirect();
+    if (redirect && redirect.access_token && redirect.refresh_token) {
+      const { error } = await sb.auth.setSession({ access_token: redirect.access_token, refresh_token: redirect.refresh_token });
+      if (error) {
+        state.ui.loginStep = "reset";
+        state.ui.loginNotice = "Ce lien n'est plus valable. Demandez-en un nouveau.";
+      } else if (redirect.type === "recovery" || redirect.type === "invite") {
+        state.ui.passwordSetup = "choose";
+      }
+    } else if (redirect) {
+      state.ui.loginStep = "reset";
+      state.ui.loginNotice = redirect.error_code === "otp_expired"
+        ? "Ce lien a expiré ou a déjà servi. Demandez-en un nouveau."
+        : "Ce lien n'est pas valable. Demandez-en un nouveau.";
+    }
+    const { data } = await sb.auth.getSession();
+    state.session = data.session;
+    render();
+    if (state.session && !state.ui.passwordSetup) loadAll();
+
+    sb.auth.onAuthStateChange((event, session) => {
+      const wasSignedIn = Boolean(state.session);
+      state.session = session;
+      if (event === "SIGNED_IN" && !wasSignedIn) {
+        render();
+        loadAll();
+      } else if (event === "SIGNED_OUT") {
+        render();
+      }
+    });
+
+    window.addEventListener("hashchange", () => {
+      state.ui.sheet = null;
+      render();
+    });
+    window.addEventListener("online", () => {
+      state.offline = false;
+      loadAll();
+    });
+    window.addEventListener("offline", () => {
+      state.offline = true;
+      render();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && state.session && navigator.onLine) loadAll();
+    });
+
+    if ("serviceWorker" in navigator && location.protocol === "https:") {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
+  }
+
+  start();
+})();
