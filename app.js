@@ -4,13 +4,16 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.2.0";
+  const VERSION = "0.3.0";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "jarvis-cache-v1";
   const QUEUE_KEY = "jarvis-queue-v1";
+  const FEED_KEY = "jarvis-feed-v1";
 
   const config = window.JARVIS_CONFIG;
+  // Flux du serveur (météo, marchés, crypto, actualités), lu avec la session de l'app.
+  const FEED_URL = config.url + "/functions/v1/widget-feed";
   const sb = window.supabase.createClient(config.url, config.key, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit", storageKey: "jarvis-auth" },
   });
@@ -37,14 +40,16 @@
     { id: "agenda", label: "Agenda", icon: "calendar" },
     { id: "plus", label: "Plus", icon: "dots" },
   ];
-  const SUBVIEWS = { projets: "plus", marches: "plus", reglages: "plus" };
+  const SUBVIEWS = { projets: "plus", marches: "plus", actualites: "plus", reglages: "plus" };
   // Ancres utilisées par le widget et par les anciennes versions.
-  const ALIASES = { briefing: "aujourdhui", meteo: "aujourdhui", emails: "aujourdhui", notes: "memoire", priorites: "taches" };
+  const ALIASES = { briefing: "aujourdhui", meteo: "aujourdhui", emails: "aujourdhui", notes: "memoire", priorites: "taches", crypto: "marches" };
 
   const state = {
     session: null,
     data: emptyData(),
     syncedAt: null,
+    feed: null,
+    feedError: null,
     offline: !navigator.onLine,
     loading: false,
     ui: {
@@ -61,7 +66,7 @@
   };
 
   function emptyData() {
-    return { profile: null, projects: [], tasks: [], memory: [], events: [], briefing: null, tokens: [] };
+    return { profile: null, projects: [], tasks: [], memory: [], events: [], briefing: null, tokens: [], location: null };
   }
 
   // -------------------------------------------------------------------------
@@ -245,6 +250,7 @@
   function saveCache() {
     try {
       localStorage.setItem(CACHE_KEY, JSON.stringify({ syncedAt: state.syncedAt, data: state.data }));
+      if (state.feed) localStorage.setItem(FEED_KEY, JSON.stringify(state.feed));
     } catch {
       // Stockage plein ou indisponible : l'app fonctionne sans cache.
     }
@@ -257,6 +263,8 @@
         state.data = { ...emptyData(), ...cached.data };
         state.syncedAt = cached.syncedAt;
       }
+      const feed = JSON.parse(localStorage.getItem(FEED_KEY) || "null");
+      if (feed && feed.version >= 2) state.feed = feed;
     } catch {
       // Cache illisible : ignoré.
     }
@@ -301,6 +309,7 @@
     try {
       await flushQueue();
       const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+      const feedTask = loadFeed();
       const results = await Promise.all([
         sb.from("profiles").select("*").maybeSingle(),
         sb.from("projects").select("*").order("position").order("name"),
@@ -309,11 +318,13 @@
         sb.from("events").select("*").gte("starts_at", since).order("starts_at").limit(200),
         sb.from("briefings").select("*").order("briefing_date", { ascending: false }).order("version", { ascending: false }).limit(1).maybeSingle(),
         sb.from("widget_tokens").select("id, label, created_at, last_used_at, revoked_at").order("created_at", { ascending: false }),
+        sb.from("user_locations").select("place, updated_at").maybeSingle(),
       ]);
       const failed = results.find((result) => result.error);
       if (failed) throw failed.error;
-      const [profile, projects, tasks, memory, events, briefing, tokens] = results.map((result) => result.data);
-      state.data = { profile, projects: projects || [], tasks: tasks || [], memory: memory || [], events: events || [], briefing, tokens: tokens || [] };
+      const [profile, projects, tasks, memory, events, briefing, tokens, location] = results.map((result) => result.data);
+      state.data = { profile, projects: projects || [], tasks: tasks || [], memory: memory || [], events: events || [], briefing, tokens: tokens || [], location };
+      await feedTask;
       state.syncedAt = new Date().toISOString();
       state.offline = false;
       saveCache();
@@ -324,6 +335,33 @@
       state.loading = false;
       render();
     }
+  }
+
+  // Flux du serveur : en cas d'échec, la dernière version reçue reste affichée avec son heure.
+  async function loadFeed() {
+    try {
+      const { data } = await sb.auth.getSession();
+      const token = data && data.session && data.session.access_token;
+      if (!token) return;
+      const response = await fetch(FEED_URL, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+      if (!response.ok) throw new Error(`Serveur J.A.R.V.I.S. : réponse ${response.status}`);
+      const feed = await response.json();
+      if (!feed || typeof feed.version !== "number" || feed.version < 2) throw new Error("Serveur J.A.R.V.I.S. : réponse inattendue");
+      state.feed = feed;
+      state.feedError = null;
+    } catch (error) {
+      state.feedError = errorText(error);
+    }
+  }
+
+  async function clearLocation() {
+    const user = state.session && state.session.user;
+    if (!user) return;
+    await run(sb.from("user_locations").delete().eq("user_id", user.id), "Position effacée");
+    state.data.location = null;
+    if (state.feed) state.feed = { ...state.feed, weather: null, location: null };
+    saveCache();
+    render();
   }
 
   async function addMemory({ content, category, review_on, origin }) {
@@ -443,7 +481,7 @@
   }
 
   async function exportData() {
-    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings"];
+    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings", "user_locations"];
     const results = await Promise.all(tables.map((table) => sb.from(table).select("*")));
     const failed = results.find((result) => result.error);
     if (failed) {
@@ -701,6 +739,175 @@
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Sources du serveur : météo, marchés, crypto, actualités
+  // -------------------------------------------------------------------------
+
+  function isNum(value) {
+    return typeof value === "number" && Number.isFinite(value);
+  }
+
+  function fmtTemp(value) {
+    return isNum(value) ? `${Math.round(value)}°` : "—";
+  }
+
+  function fmtPercent(ratio) {
+    return isNum(ratio) ? `${Math.round(ratio * 100)} %` : "—";
+  }
+
+  function fmtChange(value) {
+    if (!isNum(value)) return "—";
+    return `${value >= 0 ? "+" : "−"}${Math.abs(value).toLocaleString(LOCALE, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} %`;
+  }
+
+  // Les indices s'expriment en points ; les petits prix gardent assez de décimales pour rester lisibles.
+  function fmtPrice(quote) {
+    if (quote.group === "indices") return `${quote.price.toLocaleString(LOCALE, { maximumFractionDigits: quote.price < 1000 ? 2 : 0 })} pts`;
+    const price = quote.price;
+    const digits = price >= 1000 ? 0 : price >= 1 || price <= 0 ? 2 : Math.min(10, Math.max(4, Math.ceil(-Math.log10(price)) + 3));
+    try {
+      return new Intl.NumberFormat(LOCALE, { style: "currency", currency: quote.currency || "EUR", minimumFractionDigits: price >= 1 ? digits : Math.min(2, digits), maximumFractionDigits: digits }).format(price);
+    } catch {
+      return `${price} ${quote.currency || ""}`.trim();
+    }
+  }
+
+  function fmtWhen(iso) {
+    if (!iso) return "";
+    return ymd(new Date(iso)) === todayYmd() ? fmtTime(iso) : fmtDayMonth(iso);
+  }
+
+  // Heure d'une section, ou « non actualisé » si le serveur n'a pas pu la renouveler.
+  function freshness(section, label) {
+    if (!section) return "";
+    const time = section.updatedAt ? fmtTime(section.updatedAt) : "";
+    if (section.stale) return time ? `Non actualisé depuis ${time}` : "Non actualisé";
+    return [label, time].filter(Boolean).join(" · ");
+  }
+
+  function sourceLine(section, label) {
+    return h("p", { class: `source${section && section.stale ? " warn" : ""}` }, freshness(section, label));
+  }
+
+  function sparkline(values, up) {
+    const series = Array.isArray(values) && values.length > 1 ? values : [0, 0];
+    const min = Math.min(...series);
+    const max = Math.max(...series);
+    const span = max - min || 1;
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 64 20");
+    svg.setAttribute("width", "64");
+    svg.setAttribute("height", "20");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "spark");
+    const line = document.createElementNS(SVG_NS, "polyline");
+    line.setAttribute("points", series.map((value, i) => `${((i / (series.length - 1)) * 64).toFixed(1)},${(19 - ((value - min) / span) * 18).toFixed(1)}`).join(" "));
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", up ? "var(--up)" : "var(--down)");
+    line.setAttribute("stroke-width", "1.5");
+    svg.append(line);
+    return svg;
+  }
+
+  function quoteRow(quote, name, detail) {
+    const up = (quote.change || 0) >= 0;
+    return h("li", { class: "quote" },
+      h("span", { class: "quote-main" }, h("span", { class: "row-title" }, name), h("span", { class: "row-meta num" }, [fmtPrice(quote), detail].filter(Boolean).join(" · "))),
+      sparkline(quote.history, up),
+      h("span", { class: `quote-change num ${up ? "up" : "down"}` }, fmtChange(quote.change)),
+    );
+  }
+
+  function newsRow(item, withCategory) {
+    const meta = [withCategory ? item.category : null, item.source, fmtWhen(item.publishedAt)].filter(Boolean).join(" · ");
+    const safe = typeof item.url === "string" && /^https?:\/\//i.test(item.url);
+    const title = safe ? h("a", { class: "row-title news-link", href: item.url, target: "_blank", rel: "noopener noreferrer" }, item.title) : h("span", { class: "row-title" }, item.title);
+    return h("li", { class: "row" }, h("span", { class: "row-main static" }, title, h("span", { class: "row-meta" }, meta)));
+  }
+
+  function headlines(feed, count) {
+    const categories = (feed && feed.news && feed.news.categories) || [];
+    const picked = [];
+    for (let i = 0; picked.length < count && categories.some((c) => c.items.length > i); i++) {
+      for (const category of categories) {
+        if (picked.length >= count) break;
+        if (category.items[i]) picked.push({ ...category.items[i], category: category.label });
+      }
+    }
+    return picked;
+  }
+
+  function weatherCard() {
+    const feed = state.feed;
+    const weather = feed && feed.weather;
+    if (!weather) {
+      return card("Météo", null, empty(feed ? "Position inconnue : ouvrez le widget J.A.R.V.I.S. une fois, avec la localisation autorisée pour Scriptable." : "Météo en attente du serveur."));
+    }
+    const details = [
+      isNum(weather.apparent) ? `Ressenti ${fmtTemp(weather.apparent)}` : null,
+      isNum(weather.wind) ? `Vent ${weather.wind} km/h` : null,
+      weather.sunrise ? `Lever ${fmtTime(weather.sunrise)}` : null,
+      weather.sunset ? `Coucher ${fmtTime(weather.sunset)}` : null,
+    ].filter(Boolean).join(" · ");
+    return card(`Météo · ${weather.location}`, weather.stale ? "Non actualisé" : `Pluie ${fmtPercent(weather.rainChance)}`,
+      h("div", { class: "weather-now" },
+        h("span", { class: "weather-temp" }, fmtTemp(weather.temperature)),
+        h("span", null, h("span", { class: "row-title" }, weather.condition), h("span", { class: "row-meta" }, `${fmtTemp(weather.low)} / ${fmtTemp(weather.high)}`)),
+      ),
+      (weather.hours || []).length
+        ? h("div", { class: "hours" }, weather.hours.map((hour) => h("div", { class: "hour" },
+            h("span", { class: "muted" }, `${new Date(hour.time).getHours()} h`),
+            h("span", { class: "num" }, fmtTemp(hour.temperature)),
+            h("span", { class: "muted small" }, fmtPercent(hour.rainChance)),
+          )))
+        : null,
+      weather.summary ? h("p", null, weather.summary) : null,
+      details ? h("p", { class: "row-meta" }, details) : null,
+      sourceLine(weather, `Source : ${weather.source}`),
+    );
+  }
+
+  function marketsSummaryCard() {
+    const feed = state.feed;
+    if (!feed || (!feed.markets && !feed.crypto)) return null;
+    const quotes = ((feed.markets && feed.markets.items) || []).slice(0, 4);
+    const coins = ((feed.crypto && feed.crypto.items) || []).slice(0, 2);
+    return card("Marchés", feed.markets ? freshness(feed.markets, "Différé") : null,
+      h("ul", { class: "list quotes" }, quotes.map((q) => quoteRow(q, q.name)), coins.map((c) => quoteRow(c, c.symbol))),
+      h("a", { class: "more", href: "#marches" }, "Tous les marchés et la crypto"),
+    );
+  }
+
+  function newsSummaryCard() {
+    const feed = state.feed;
+    if (!feed || !feed.news) return null;
+    return card("Actualités", freshness(feed.news, ""),
+      h("ul", { class: "list" }, headlines(feed, 4).map((item) => newsRow(item, true))),
+      h("a", { class: "more", href: "#actualites" }, "Toutes les actualités"),
+    );
+  }
+
+  function sourcesCard() {
+    const feed = state.feed;
+    const status = (section, label, missing) => {
+      if (!feed) return state.feedError || "En attente du serveur";
+      if (!section) return missing;
+      return freshness(section, label);
+    };
+    const rows = [
+      ["Météo", status(feed && feed.weather, "Open-Meteo", "Position inconnue")],
+      ["Marchés", status(feed && feed.markets, "Yahoo Finance", "Indisponible")],
+      ["Crypto", status(feed && feed.crypto, "CoinGecko", "Indisponible")],
+      ["Actualités", status(feed && feed.news, "Flux RSS", "Indisponible")],
+      ["Gmail", "Pas encore connecté"],
+      ["Google Calendar", "Pas encore connecté"],
+    ];
+    return card("Sources", null,
+      h("ul", { class: "sources" }, rows.map(([name, value]) => h("li", null, h("span", null, name), h("span", { class: /^Non actualisé|Indisponible|réponse/i.test(value) ? "warn" : "muted" }, value)))),
+      state.feedError && feed ? h("p", { class: "source warn" }, `Dernière actualisation impossible : ${state.feedError}`) : null,
+    );
+  }
+
   function viewToday() {
     const today = todayYmd();
     const due = state.data.memory.filter((item) => item.status === "inbox" && item.review_on && item.review_on <= today);
@@ -718,6 +925,7 @@
           ? [h("p", { class: "lead" }, briefing.headline), h("ul", { class: "points" }, (briefing.points || []).map((point) => h("li", null, String(point))))]
           : h("p", { class: "muted" }, "Le briefing automatique de 07h00 arrivera avec les intégrations (Phase 5)."),
       ),
+      weatherCard(),
       card("À revoir aujourd'hui", due.length ? `${due.length}` : null,
         due.length ? h("ul", { class: "list" }, due.map((item) => memoryRow(item))) : empty("Rien à revoir aujourd'hui."),
       ),
@@ -728,16 +936,16 @@
       card("Prochains rendez-vous", null,
         upcoming.length ? h("ul", { class: "list" }, upcoming.map((event) => {
           const row = eventRow(event);
+          // Suppression réservée à l'onglet Agenda : ici, le titre garde toute la largeur.
+          row.querySelectorAll("button").forEach((button) => button.remove());
           const dayYmd = ymd(new Date(event.starts_at));
           if (dayYmd !== today) row.querySelector(".time").textContent = `${dayLabel(dayYmd).split(" ")[0]} ${fmtTime(event.starts_at)}`;
           return row;
         })) : empty("Aucun rendez-vous à venir."),
       ),
-      card("Sources", null,
-        h("ul", { class: "sources" },
-          ["Météo", "Marchés", "Gmail", "Google Calendar"].map((name) => h("li", null, h("span", null, name), h("span", { class: "muted" }, "Pas encore connecté"))),
-        ),
-      ),
+      marketsSummaryCard(),
+      newsSummaryCard(),
+      sourcesCard(),
     );
   }
 
@@ -877,7 +1085,8 @@
   function viewMore() {
     const entries = [
       ["projets", "Projets", `${state.data.projects.filter((p) => !p.archived).length} actifs`],
-      ["marches", "Marchés", "Pas encore connectés"],
+      ["marches", "Marchés", "Indices, matières premières, actions, crypto"],
+      ["actualites", "Actualités", "Immobilier, économie, monde, France"],
       ["reglages", "Réglages", "Widget, export, compte"],
     ];
     return h("main", null,
@@ -931,10 +1140,45 @@
   }
 
   function viewMarkets() {
+    const feed = state.feed;
+    const markets = feed && feed.markets;
+    const crypto = feed && feed.crypto;
+    const groups = markets ? (markets.groups || []).map((group) => ({ ...group, items: markets.items.filter((q) => q.group === group.id) })).filter((g) => g.items.length) : [];
     return h("main", null,
       header("Marchés"),
       h("p", { class: "back" }, h("a", { href: "#plus" }, "‹ Plus")),
-      card(null, null, h("p", { class: "muted" }, "Les cotations (crypto, indices, actions, matières premières) arriveront en Phase 4, chacune avec sa source et son heure. Aucune donnée n'est affichée d'ici là.")),
+      markets
+        ? groups.map((group, i) => card(group.label, i === 0 ? freshness(markets, "Différé") : null,
+            h("ul", { class: "list quotes" }, group.items.map((q) => quoteRow(q, q.name, q.marketTime ? fmtWhen(q.marketTime) : null))),
+            i === groups.length - 1
+              ? [
+                  (markets.failed || []).length ? h("p", { class: "source warn" }, `Indisponible pour l'instant : ${markets.failed.join(", ")}`) : null,
+                  sourceLine(markets, `Source : ${markets.source} · cours différés`),
+                ]
+              : null,
+          ))
+        : card(null, null, empty(feed ? "Cours indisponibles pour le moment." : state.feedError || "En attente du serveur.")),
+      crypto
+        ? card("Crypto", freshness(crypto, "24 h"),
+            h("ul", { class: "list quotes" }, crypto.items.map((c) => quoteRow(c, c.symbol, c.name))),
+            sourceLine(crypto, `Source : ${crypto.source} · variation sur 24 h`),
+          )
+        : null,
+    );
+  }
+
+  function viewNews() {
+    const feed = state.feed;
+    const news = feed && feed.news;
+    return h("main", null,
+      header("Actualités"),
+      h("p", { class: "back" }, h("a", { href: "#plus" }, "‹ Plus")),
+      news
+        ? news.categories.map((category, i) => card(category.label, i === 0 ? freshness(news, "") : `${category.items.length}`,
+            h("ul", { class: "list" }, category.items.map((item) => newsRow(item, false))),
+          ))
+        : card(null, null, empty(feed ? "Actualités indisponibles pour le moment." : state.feedError || "En attente du serveur.")),
+      news ? h("p", { class: "source center" }, "Toucher un titre ouvre l'article sur le site de sa source.") : null,
     );
   }
 
@@ -951,6 +1195,15 @@
           h("button", { type: "button", class: "btn ghost", onclick: () => openSheet("password") }, "Changer le mot de passe"),
           h("button", { type: "button", class: "btn ghost", onclick: signOut }, "Se déconnecter"),
         ),
+      ),
+      card("Position", null,
+        h("p", { class: "muted small" }, "Le widget envoie sa position arrondie à environ 1 km pour la météo. Seule la dernière est gardée, sans historique."),
+        state.data.location
+          ? [
+              h("p", null, `${state.data.location.place || "Lieu sans nom"} · mise à jour ${fmtWhen(state.data.location.updated_at)}`),
+              h("div", { class: "form-actions" }, confirmButton("Effacer ma position", "Confirmer l'effacement", clearLocation)),
+            ]
+          : h("p", { class: "muted" }, "Aucune position enregistrée."),
       ),
       card("Jeton du widget", null,
         h("p", { class: "muted small" }, "Le widget Scriptable lit vos données avec ce jeton. Créez-en un nouveau si vous changez de téléphone, puis révoquez l'ancien."),
@@ -1228,10 +1481,13 @@
     try {
       localStorage.removeItem(CACHE_KEY);
       localStorage.removeItem(QUEUE_KEY);
+      localStorage.removeItem(FEED_KEY);
     } catch {
       // Ignoré.
     }
     state.data = emptyData();
+    state.feed = null;
+    state.feedError = null;
     state.syncedAt = null;
     state.ui.loginStep = "password";
     render();
@@ -1249,6 +1505,7 @@
     plus: viewMore,
     projets: viewProjects,
     marches: viewMarkets,
+    actualites: viewNews,
     reglages: viewSettings,
   };
 

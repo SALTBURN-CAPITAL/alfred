@@ -76,7 +76,8 @@ h2 { font-family: var(--serif); font-weight: 400; font-size: 20px; }
 .check.high { border-color: var(--gold); }
 .check.done { background: var(--up); border-color: var(--up); }
 .sources { list-style: none; }
-.sources li { display: flex; justify-content: space-between; padding: 8px 0; border-top: 1px solid var(--line); font-size: 15px; }
+.sources li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 15px; }
+.sources li > span:last-child { text-align: right; }
 .sources li:first-child { border-top: 0; }
 
 .segmented { display: flex; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 3px; margin-bottom: 14px; }
@@ -112,6 +113,26 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: rgba(20
 .btn.link { background: none; border: none; padding: 6px 0; color: var(--gold); font-weight: 500; font-size: 14px; }
 .form-actions.start { justify-content: flex-start; }
 .login .card p + p { margin-top: 8px; }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.warn { color: var(--down); }
+.up { color: var(--up); }
+.down { color: var(--down); }
+.source { margin-top: 10px; font-size: 12px; color: var(--muted); }
+.source.warn { color: var(--down); }
+.source.center { text-align: center; margin: 4px 0 12px; }
+.quotes .quote { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); }
+.quotes .quote:first-child { border-top: 0; padding-top: 2px; }
+.quote-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.quote-main .row-title, .quote-main .row-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quote-change { min-width: 68px; text-align: right; font-weight: 600; font-size: 14px; }
+.spark { flex: 0 0 64px; }
+.weather-now { display: flex; align-items: center; gap: 14px; }
+.weather-now > span:last-child { display: flex; flex-direction: column; }
+.weather-temp { font-size: 46px; font-weight: 200; line-height: 1; }
+.hours { display: flex; justify-content: space-between; margin: 14px 0 10px; text-align: center; }
+.hour { display: flex; flex-direction: column; gap: 2px; font-size: 14px; min-width: 40px; }
+.news-link { color: var(--text); }
+.news-link:active { color: var(--gold); }
 .notice { background: rgba(201, 106, 92, .12); border: 1px solid rgba(201, 106, 92, .35); color: var(--text); border-radius: 10px; padding: 10px 12px; font-size: 14px; margin: 0; }
 
 .capture { display: flex; flex-direction: column; gap: 6px; }

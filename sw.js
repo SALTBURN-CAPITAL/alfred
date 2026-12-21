@@ -1,6 +1,6 @@
 // Service worker J.A.R.V.I.S. : met en cache l'application elle-même pour l'ouvrir hors ligne.
 // Les données (Supabase) ne passent jamais par ce cache.
-const CACHE = "jarvis-shell-0.2.0";
+const CACHE = "jarvis-shell-0.3.0";
 const SHELL = [
   "./",
   "./index.html",
