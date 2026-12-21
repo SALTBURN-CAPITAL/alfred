@@ -1,21 +1,21 @@
-// J.A.R.V.I.S. — web app (Phase 3)
+// ALFRED — web app
 // Saisie et consultation : Aujourd'hui, Mémoire, Tâches, Agenda, Projets, Réglages.
 // Tout le contenu saisi est inséré dans le DOM comme texte (jamais comme HTML).
 "use strict";
 
 (() => {
-  const VERSION = "0.3.0";
+  const VERSION = "0.4.0";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
-  const CACHE_KEY = "jarvis-cache-v1";
-  const QUEUE_KEY = "jarvis-queue-v1";
-  const FEED_KEY = "jarvis-feed-v1";
+  const CACHE_KEY = "alfred-cache-v1";
+  const QUEUE_KEY = "alfred-queue-v1";
+  const FEED_KEY = "alfred-feed-v1";
 
-  const config = window.JARVIS_CONFIG;
+  const config = window.ALFRED_CONFIG;
   // Flux du serveur (météo, marchés, crypto, actualités), lu avec la session de l'app.
   const FEED_URL = config.url + "/functions/v1/widget-feed";
   const sb = window.supabase.createClient(config.url, config.key, {
-    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit", storageKey: "jarvis-auth" },
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit", storageKey: "alfred-auth" },
   });
 
   const CATEGORIES = [
@@ -66,7 +66,7 @@
   };
 
   function emptyData() {
-    return { profile: null, projects: [], tasks: [], memory: [], events: [], briefing: null, tokens: [], location: null };
+    return { profile: null, projects: [], tasks: [], memory: [], events: [], calendarSyncedAt: null, briefing: null, tokens: [], location: null };
   }
 
   // -------------------------------------------------------------------------
@@ -308,22 +308,31 @@
     render();
     try {
       await flushQueue();
-      const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
       const feedTask = loadFeed();
       const results = await Promise.all([
         sb.from("profiles").select("*").maybeSingle(),
         sb.from("projects").select("*").order("position").order("name"),
         sb.from("tasks").select("*").order("created_at", { ascending: false }).limit(500),
         sb.from("memory_items").select("*").order("created_at", { ascending: false }).limit(500),
-        sb.from("events").select("*").gte("starts_at", since).order("starts_at").limit(200),
+        sb.from("device_calendars").select("events, synced_at").maybeSingle(),
         sb.from("briefings").select("*").order("briefing_date", { ascending: false }).order("version", { ascending: false }).limit(1).maybeSingle(),
         sb.from("widget_tokens").select("id, label, created_at, last_used_at, revoked_at").order("created_at", { ascending: false }),
         sb.from("user_locations").select("place, updated_at").maybeSingle(),
       ]);
       const failed = results.find((result) => result.error);
       if (failed) throw failed.error;
-      const [profile, projects, tasks, memory, events, briefing, tokens, location] = results.map((result) => result.data);
-      state.data = { profile, projects: projects || [], tasks: tasks || [], memory: memory || [], events: events || [], briefing, tokens: tokens || [], location };
+      const [profile, projects, tasks, memory, calendar, briefing, tokens, location] = results.map((result) => result.data);
+      state.data = {
+        profile,
+        projects: projects || [],
+        tasks: tasks || [],
+        memory: memory || [],
+        events: deviceEvents(calendar),
+        calendarSyncedAt: calendar ? calendar.synced_at : null,
+        briefing,
+        tokens: tokens || [],
+        location,
+      };
       await feedTask;
       state.syncedAt = new Date().toISOString();
       state.offline = false;
@@ -344,9 +353,9 @@
       const token = data && data.session && data.session.access_token;
       if (!token) return;
       const response = await fetch(FEED_URL, { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
-      if (!response.ok) throw new Error(`Serveur J.A.R.V.I.S. : réponse ${response.status}`);
+      if (!response.ok) throw new Error(`Serveur ALFRED : réponse ${response.status}`);
       const feed = await response.json();
-      if (!feed || typeof feed.version !== "number" || feed.version < 2) throw new Error("Serveur J.A.R.V.I.S. : réponse inattendue");
+      if (!feed || typeof feed.version !== "number" || feed.version < 2) throw new Error("Serveur ALFRED : réponse inattendue");
       state.feed = feed;
       state.feedError = null;
     } catch (error) {
@@ -354,11 +363,15 @@
     }
   }
 
-  async function clearLocation() {
+  // Efface ce que le widget a envoyé : dernière position (et sa météo) et agenda synchronisé.
+  async function clearDeviceData() {
     const user = state.session && state.session.user;
     if (!user) return;
-    await run(sb.from("user_locations").delete().eq("user_id", user.id), "Position effacée");
+    await run(sb.from("user_locations").delete().eq("user_id", user.id));
+    await run(sb.from("device_calendars").delete().eq("user_id", user.id), "Données du widget effacées");
     state.data.location = null;
+    state.data.events = [];
+    state.data.calendarSyncedAt = null;
     if (state.feed) state.feed = { ...state.feed, weather: null, location: null };
     saveCache();
     render();
@@ -437,18 +450,26 @@
     render();
   }
 
-  async function addEvent(values) {
-    const data = await run(sb.from("events").insert(values).select().single(), "Rendez-vous ajouté");
-    state.data.events = [...state.data.events, data].sort((a, b) => a.starts_at.localeCompare(b.starts_at));
-    saveCache();
-    render();
+  // Agenda envoyé par le widget depuis le calendrier de l'iPhone (comptes Google inclus), en lecture seule.
+  function deviceEvents(calendar) {
+    const list = calendar && Array.isArray(calendar.events) ? calendar.events : [];
+    return list
+      .filter((event) => event && typeof event.start === "string")
+      .map((event) => ({
+        title: String(event.title || "Sans titre"),
+        starts_at: event.start,
+        ends_at: event.end || null,
+        all_day: event.allDay === true,
+        location: event.location || null,
+        calendar: event.calendar || null,
+      }))
+      .sort((a, b) => a.starts_at.localeCompare(b.starts_at) || Number(b.all_day) - Number(a.all_day));
   }
 
-  async function deleteEvent(id) {
-    await run(sb.from("events").delete().eq("id", id), "Rendez-vous supprimé");
-    state.data.events = state.data.events.filter((event) => event.id !== id);
-    saveCache();
-    render();
+  // Un rendez-vous reste affiché jusqu'à sa fin (journée entière : jusqu'à minuit).
+  function notFinished(event) {
+    const end = event.ends_at ? Date.parse(event.ends_at) : Date.parse(event.starts_at) + 3600000;
+    return end > Date.now();
   }
 
   async function addProject(name, color) {
@@ -481,19 +502,19 @@
   }
 
   async function exportData() {
-    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings", "user_locations"];
+    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings", "user_locations", "device_calendars"];
     const results = await Promise.all(tables.map((table) => sb.from(table).select("*")));
     const failed = results.find((result) => result.error);
     if (failed) {
       toast(errorText(failed.error), "error");
       return;
     }
-    const payload = { exported_at: new Date().toISOString(), application: `J.A.R.V.I.S. ${VERSION}` };
+    const payload = { exported_at: new Date().toISOString(), application: `ALFRED ${VERSION}` };
     tables.forEach((table, i) => {
       payload[table] = results[i].data;
     });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const link = h("a", { href: URL.createObjectURL(blob), download: `jarvis-export-${todayYmd()}.json` });
+    const link = h("a", { href: URL.createObjectURL(blob), download: `alfred-export-${todayYmd()}.json` });
     document.body.append(link);
     link.click();
     link.remove();
@@ -531,7 +552,7 @@
   function header(title, subtitle) {
     return h("header", { class: "top" },
       h("div", { class: "top-row" },
-        h("span", { class: "logo" }, "J.A.R.V.I.S."),
+        h("span", { class: "logo" }, "ALFRED"),
         h("button", { type: "button", class: "icon-btn", "aria-label": "Actualiser", onclick: () => loadAll() }, icon("refresh", 20)),
       ),
       h("h1", null, title),
@@ -731,11 +752,10 @@
       h("span", { class: "time" }, event.all_day ? "Journée" : fmtTime(event.starts_at)),
       h("span", { class: "row-main static" },
         h("span", { class: "row-title" }, event.title),
-        event.location || event.ends_at
-          ? h("span", { class: "row-meta" }, [event.ends_at ? `Jusqu'à ${fmtTime(event.ends_at)}` : null, event.location].filter(Boolean).join(" · "))
+        event.location || event.ends_at || event.calendar
+          ? h("span", { class: "row-meta" }, [event.ends_at && !event.all_day ? `Jusqu'à ${fmtTime(event.ends_at)}` : null, event.location, event.calendar].filter(Boolean).join(" · "))
           : null,
       ),
-      event.source === "manuel" ? confirmButton("Supprimer", "Confirmer", () => deleteEvent(event.id), "btn ghost small") : null,
     );
   }
 
@@ -841,7 +861,7 @@
     const feed = state.feed;
     const weather = feed && feed.weather;
     if (!weather) {
-      return card("Météo", null, empty(feed ? "Position inconnue : ouvrez le widget J.A.R.V.I.S. une fois, avec la localisation autorisée pour Scriptable." : "Météo en attente du serveur."));
+      return card("Météo", null, empty(feed ? "Position inconnue : ouvrez le widget ALFRED une fois, avec la localisation autorisée pour Scriptable." : "Météo en attente du serveur."));
     }
     const details = [
       isNum(weather.apparent) ? `Ressenti ${fmtTemp(weather.apparent)}` : null,
@@ -899,8 +919,9 @@
       ["Marchés", status(feed && feed.markets, "Yahoo Finance", "Indisponible")],
       ["Crypto", status(feed && feed.crypto, "CoinGecko", "Indisponible")],
       ["Actualités", status(feed && feed.news, "Flux RSS", "Indisponible")],
+      ["Calendrier de l'iPhone", state.data.calendarSyncedAt ? `Synchronisé à ${fmtTime(state.data.calendarSyncedAt)}` : "Pas encore synchronisé"],
+      ["Google Tasks", "Pas encore connecté"],
       ["Gmail", "Pas encore connecté"],
-      ["Google Calendar", "Pas encore connecté"],
     ];
     return card("Sources", null,
       h("ul", { class: "sources" }, rows.map(([name, value]) => h("li", null, h("span", null, name), h("span", { class: /^Non actualisé|Indisponible|réponse/i.test(value) ? "warn" : "muted" }, value)))),
@@ -913,7 +934,7 @@
     const due = state.data.memory.filter((item) => item.status === "inbox" && item.review_on && item.review_on <= today);
     const open = state.data.tasks.filter((task) => task.status !== "done").sort(sortTasks);
     const overdue = open.filter(isOverdue).length;
-    const upcoming = state.data.events.filter((event) => Date.parse(event.starts_at) >= Date.now() - 15 * 60000).slice(0, 4);
+    const upcoming = state.data.events.filter(notFinished).slice(0, 4);
     const briefing = state.data.briefing;
 
     return h("main", null,
@@ -936,12 +957,10 @@
       card("Prochains rendez-vous", null,
         upcoming.length ? h("ul", { class: "list" }, upcoming.map((event) => {
           const row = eventRow(event);
-          // Suppression réservée à l'onglet Agenda : ici, le titre garde toute la largeur.
-          row.querySelectorAll("button").forEach((button) => button.remove());
           const dayYmd = ymd(new Date(event.starts_at));
           if (dayYmd !== today) row.querySelector(".time").textContent = `${dayLabel(dayYmd).split(" ")[0]} ${fmtTime(event.starts_at)}`;
           return row;
-        })) : empty("Aucun rendez-vous à venir."),
+        })) : empty(state.data.calendarSyncedAt ? "Aucun rendez-vous à venir." : "Agenda pas encore synchronisé par le widget."),
       ),
       marketsSummaryCard(),
       newsSummaryCard(),
@@ -1035,50 +1054,20 @@
 
   function viewAgenda() {
     const groups = new Map();
-    for (const event of state.data.events.filter((e) => Date.parse(e.starts_at) >= Date.now() - 12 * 3600 * 1000)) {
+    for (const event of state.data.events.filter(notFinished)) {
       const key = ymd(new Date(event.starts_at));
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(event);
     }
-    const date = h("input", { type: "date", required: true, value: todayYmd(), "aria-label": "Date" });
-    const start = h("input", { type: "time", value: "09:00", "aria-label": "Début" });
-    const end = h("input", { type: "time", "aria-label": "Fin" });
-    const title = h("input", { type: "text", required: true, maxlength: 500, placeholder: "Rendez-vous", "aria-label": "Intitulé" });
-    const place = h("input", { type: "text", maxlength: 500, placeholder: "Facultatif", "aria-label": "Lieu" });
-    const allDay = h("input", { type: "checkbox", "aria-label": "Toute la journée" });
-    const form = h("form", {
-      class: "form",
-      onsubmit: async (event) => {
-        event.preventDefault();
-        if (!title.value.trim() || !date.value) return;
-        const startsAt = localIso(date.value, allDay.checked ? "00:00" : start.value || "09:00");
-        let endsAt = null;
-        if (!allDay.checked && end.value) {
-          endsAt = localIso(date.value, end.value);
-          if (endsAt < startsAt) {
-            toast("La fin doit suivre le début.", "error");
-            return;
-          }
-        }
-        await addEvent({ title: title.value.trim(), location: place.value.trim() || null, starts_at: startsAt, ends_at: endsAt, all_day: allDay.checked });
-        form.reset();
-        date.value = todayYmd();
-        start.value = "09:00";
-      },
-    },
-      field("Rendez-vous", title),
-      h("div", { class: "grid3" }, field("Date", date), field("Début", start), field("Fin", end)),
-      field("Lieu", place),
-      h("label", { class: "inline" }, allDay, " Toute la journée"),
-      h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, "Ajouter")),
-    );
-
+    const synced = state.data.calendarSyncedAt;
     return h("main", null,
-      header("Agenda", "Rendez-vous saisis ici ; Google Calendar s'ajoutera en Phase 5."),
-      h("details", { class: "card add" }, h("summary", null, icon("plus", 18), "Nouveau rendez-vous"), form),
+      header("Agenda", "Calendrier de l'iPhone, synchronisé par le widget"),
       groups.size
         ? Array.from(groups.entries()).map(([day, events]) => card(dayLabel(day), String(events.length), h("ul", { class: "list" }, events.map(eventRow))))
-        : card(null, null, empty("Aucun rendez-vous à venir.")),
+        : card(null, null, empty(synced
+            ? "Aucun rendez-vous dans les 7 prochains jours."
+            : "Agenda pas encore synchronisé : ouvrez le widget ALFRED une fois, avec l'accès au calendrier autorisé pour Scriptable.")),
+      h("p", { class: "source center" }, synced ? `Synchronisé ${fmtWhen(synced) === fmtTime(synced) ? `à ${fmtTime(synced)}` : `le ${fmtWhen(synced)}`} · pour ajouter un rendez-vous, utilisez l'app Calendrier de l'iPhone.` : "Pour ajouter un rendez-vous, utilisez l'app Calendrier de l'iPhone."),
     );
   }
 
@@ -1196,14 +1185,13 @@
           h("button", { type: "button", class: "btn ghost", onclick: signOut }, "Se déconnecter"),
         ),
       ),
-      card("Position", null,
-        h("p", { class: "muted small" }, "Le widget envoie sa position arrondie à environ 1 km pour la météo. Seule la dernière est gardée, sans historique."),
-        state.data.location
-          ? [
-              h("p", null, `${state.data.location.place || "Lieu sans nom"} · mise à jour ${fmtWhen(state.data.location.updated_at)}`),
-              h("div", { class: "form-actions" }, confirmButton("Effacer ma position", "Confirmer l'effacement", clearLocation)),
-            ]
-          : h("p", { class: "muted" }, "Aucune position enregistrée."),
+      card("Données envoyées par le widget", null,
+        h("p", { class: "muted small" }, "Le widget envoie sa position arrondie à environ 1 km (pour la météo) et les 7 prochains jours du calendrier de l'iPhone. Chaque envoi remplace le précédent, sans historique."),
+        h("p", null, state.data.location ? `Position : ${state.data.location.place || "lieu sans nom"} · ${fmtWhen(state.data.location.updated_at)}` : "Position : aucune"),
+        h("p", null, state.data.calendarSyncedAt ? `Agenda : ${state.data.events.length} rendez-vous · ${fmtWhen(state.data.calendarSyncedAt)}` : "Agenda : aucun"),
+        state.data.location || state.data.calendarSyncedAt
+          ? h("div", { class: "form-actions" }, confirmButton("Effacer ces données", "Confirmer l'effacement", clearDeviceData))
+          : null,
       ),
       card("Jeton du widget", null,
         h("p", { class: "muted small" }, "Le widget Scriptable lit vos données avec ce jeton. Créez-en un nouveau si vous changez de téléphone, puis révoquez l'ancien."),
@@ -1235,7 +1223,7 @@
         h("p", { class: "muted small" }, "Export complet au format JSON : profil, projets, tâches, mémoire, agenda, briefings."),
         h("div", { class: "form-actions" }, h("button", { type: "button", class: "btn ghost", onclick: exportData }, "Exporter mes données")),
       ),
-      h("p", { class: "version" }, `J.A.R.V.I.S. web ${VERSION}`),
+      h("p", { class: "version" }, `ALFRED web ${VERSION}`),
     );
   }
 
@@ -1335,7 +1323,11 @@
 
   function loginShell(...children) {
     return h("main", { class: "login" },
-      h("div", { class: "login-brand" }, h("span", { class: "logo big" }, "J.A.R.V.I.S."), h("p", { class: "muted" }, "Personal Intelligence System")),
+      h("div", { class: "login-brand" },
+        h("img", { class: "mark", src: "icons/logo-a.png", alt: "" }),
+        h("span", { class: "logo big" }, "ALFRED"),
+        h("p", { class: "muted" }, "Personal Intelligence System"),
+      ),
       ...children,
     );
   }
@@ -1464,14 +1456,14 @@
         isStandalone()
           ? h("p", null, "Vous êtes connecté.")
           : [
-              h("p", null, "Ouvrez maintenant J.A.R.V.I.S. depuis l'écran d'accueil de l'iPhone et connectez-vous avec votre email et ce mot de passe."),
+              h("p", null, "Ouvrez maintenant ALFRED depuis l'écran d'accueil de l'iPhone et connectez-vous avec votre email et ce mot de passe."),
               h("p", { class: "muted small" }, "Si l'icône n'est pas encore sur l'écran d'accueil : bouton Partager de Safari, puis « Sur l'écran d'accueil »."),
             ],
         h("div", { class: "form-actions" }, h("button", { type: "button", class: "btn ghost", onclick: () => { state.ui.passwordSetup = null; render(); loadAll(); } }, "Continuer ici")),
       ));
     }
     return loginShell(card("Choisissez votre mot de passe", null,
-      h("p", { class: "muted small" }, "Il servira à vous connecter à J.A.R.V.I.S."),
+      h("p", { class: "muted small" }, "Il servira à vous connecter à ALFRED."),
       passwordForm("Enregistrer", () => { state.ui.passwordSetup = "done"; render(); }),
     ));
   }

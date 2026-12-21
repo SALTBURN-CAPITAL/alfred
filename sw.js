@@ -1,6 +1,6 @@
-// Service worker J.A.R.V.I.S. : met en cache l'application elle-même pour l'ouvrir hors ligne.
+// Service worker ALFRED : met en cache l'application elle-même pour l'ouvrir hors ligne.
 // Les données (Supabase) ne passent jamais par ce cache.
-const CACHE = "jarvis-shell-0.3.0";
+const CACHE = "alfred-shell-0.4.0";
 const SHELL = [
   "./",
   "./index.html",
@@ -11,6 +11,7 @@ const SHELL = [
   "./icons/icon-192.png",
   "./icons/icon-512.png",
   "./icons/apple-touch-icon.png",
+  "./icons/logo-a.png",
 ];
 
 self.addEventListener("install", (event) => {

@@ -1,6 +1,6 @@
-# J.A.R.V.I.S. — web app
+# ALFRED — web app
 
-Web app personnelle de saisie et de consultation : notes (Mémoire), tâches, projets, agenda et réglages du widget Scriptable.
+Web app personnelle de saisie et de consultation : notes (Mémoire), tâches, projets, agenda (calendrier de l'iPhone, en lecture), météo, marchés, crypto, actualités et réglages du widget Scriptable.
 
 - Application autonome : `index.html`, `app.js`, `config.js`
 - Installation sur l'écran d'accueil et cache hors ligne : `manifest.webmanifest`, `sw.js`

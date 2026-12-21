@@ -10,11 +10,11 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="J.A.R.V.I.S.">
+<meta name="apple-mobile-web-app-title" content="ALFRED">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png" type="image/png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<title>J.A.R.V.I.S.</title>
+<title>ALFRED</title>
 <style>
 :root {
   --bg: #0D0E11; --surface: #15171C; --raised: #1C1F26; --night: #0E1C33; --night-light: #1A2E4F;
@@ -32,7 +32,7 @@ a { color: var(--gold); text-decoration: none; }
 
 .top { margin-bottom: 14px; }
 .top-row { display: flex; align-items: center; justify-content: space-between; }
-.logo { font-family: var(--serif); color: var(--gold); letter-spacing: .18em; font-size: 13px; }
+.logo { font-family: var(--serif); color: var(--gold); letter-spacing: .32em; font-size: 13px; }
 .logo.big { font-size: 22px; }
 h1 { font-family: var(--serif); font-weight: 400; font-size: 30px; line-height: 1.15; margin-top: 4px; }
 h2 { font-family: var(--serif); font-weight: 400; font-size: 20px; }
@@ -158,6 +158,7 @@ details.add[open] > summary { margin-bottom: 14px; }
 
 .login { display: flex; flex-direction: column; justify-content: center; min-height: 100vh; }
 .login-brand { text-align: center; margin-bottom: 24px; }
+.login-brand .mark { display: block; height: 64px; margin: 0 auto 14px; }
 
 .toast { position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 84px); transform: translateX(-50%) translateY(20px); background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; font-size: 14px; max-width: calc(100% - 32px); opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; z-index: 30; }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
