@@ -5,7 +5,7 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.5.1";
+  const VERSION = "0.6.0";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "alfred-cache-v1";
@@ -32,6 +32,8 @@
   const SCOPE_GMAIL = "https://www.googleapis.com/auth/gmail.readonly";
   const SCOPE_TASKS = "https://www.googleapis.com/auth/tasks.readonly";
   const KNOWN_SPACES = ["Perso", "GEXIA", "SALTBURN CAPITAL"];
+  // Briefing de 07h00 rédigé par le serveur (sans IA) et notification « Briefing prêt ».
+  const BRIEFING_URL = config.url + "/functions/v1/briefing";
   const sb = window.supabase.createClient(config.url, config.key, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit", storageKey: "alfred-auth" },
   });
@@ -80,13 +82,17 @@
       taskProject: "all",
       taskSpace: "all",
       googleBusy: false,
+      briefingBusy: false,
+      pushBusy: false,
+      pushChecked: false,
+      pushEndpoint: null,
       sheet: null,
       newToken: null,
     },
   };
 
   function emptyData() {
-    return { profile: null, projects: [], tasks: [], memory: [], events: [], calendarSyncedAt: null, briefing: null, tokens: [], location: null, googleAccounts: [] };
+    return { profile: null, projects: [], tasks: [], memory: [], events: [], calendarSyncedAt: null, briefing: null, tokens: [], location: null, googleAccounts: [], pushSubscriptions: [] };
   }
 
   // -------------------------------------------------------------------------
@@ -339,10 +345,11 @@
         sb.from("widget_tokens").select("id, label, created_at, last_used_at, revoked_at").order("created_at", { ascending: false }),
         sb.from("user_locations").select("place, updated_at").maybeSingle(),
         sb.from("google_accounts").select("id, email, space, scopes, status, connected_at, synced_at, last_error").order("connected_at"),
+        sb.from("push_subscriptions").select("id, endpoint, device, created_at, last_sent_at, last_status").order("created_at"),
       ]);
       const failed = results.find((result) => result.error);
       if (failed) throw failed.error;
-      const [profile, projects, tasks, memory, calendar, briefing, tokens, location, googleAccounts] = results.map((result) => result.data);
+      const [profile, projects, tasks, memory, calendar, briefing, tokens, location, googleAccounts, pushSubscriptions] = results.map((result) => result.data);
       state.data = {
         profile,
         projects: projects || [],
@@ -354,6 +361,7 @@
         tokens: tokens || [],
         location,
         googleAccounts: googleAccounts || [],
+        pushSubscriptions: pushSubscriptions || [],
       };
       await feedTask;
       state.syncedAt = new Date().toISOString();
@@ -414,6 +422,157 @@
       state.ui.googleBusy = false;
       render();
     }
+  }
+
+  // Briefing : le serveur le rédige à 07h00 ; « Préparer maintenant » le rédige tout de suite (même règles).
+  async function prepareBriefing() {
+    if (state.ui.briefingBusy) return;
+    state.ui.briefingBusy = true;
+    render();
+    try {
+      const token = await accessToken();
+      if (!token) throw new Error("Session expirée. Reconnectez-vous.");
+      const response = await fetch(`${BRIEFING_URL}/now`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.briefing) throw new Error(data.error || `Serveur ALFRED : réponse ${response.status}`);
+      state.data.briefing = {
+        briefing_date: data.briefing.date,
+        generated_at: data.briefing.generatedAt,
+        headline: data.briefing.headline,
+        points: data.briefing.points,
+        sections: { trigger: "manuel" },
+      };
+      saveCache();
+      toast("Briefing préparé");
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      state.ui.briefingBusy = false;
+      render();
+    }
+  }
+
+  // Notifications (Web Push) : l'iPhone les accepte pour une web app ouverte depuis l'écran d'accueil.
+  const pushSupported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+
+  function b64UrlToBytes(value) {
+    const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
+    const binary = atob(base64 + "===".slice((base64.length + 3) % 4));
+    return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  }
+
+  function bytesToB64Url(buffer) {
+    let binary = "";
+    for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function deviceLabel() {
+    const agent = navigator.userAgent || "";
+    if (/iPhone/.test(agent)) return "iPhone";
+    if (/iPad/.test(agent)) return "iPad";
+    if (/Macintosh/.test(agent)) return "Mac";
+    return "Navigateur";
+  }
+
+  // Abonnement de cet appareil, lu une fois à l'ouverture des Réglages.
+  async function checkPush() {
+    state.ui.pushChecked = true;
+    if (!pushSupported()) return;
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription();
+      state.ui.pushEndpoint = subscription ? subscription.endpoint : null;
+    } catch {
+      state.ui.pushEndpoint = null;
+    }
+    render();
+  }
+
+  async function reloadPushSubscriptions() {
+    const { data, error } = await sb.from("push_subscriptions").select("id, endpoint, device, created_at, last_sent_at, last_status").order("created_at");
+    if (!error) state.data.pushSubscriptions = data || [];
+  }
+
+  async function enablePush() {
+    if (state.ui.pushBusy || !pushSupported()) return;
+    // Autorisation demandée tout de suite, pendant le toucher (exigé par l'iPhone).
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      toast(permission === "denied" ? "Notifications refusées : réactivez-les dans les Réglages de l'iPhone." : "Notification non autorisée.", "error");
+      render();
+      return;
+    }
+    state.ui.pushBusy = true;
+    render();
+    try {
+      const token = await accessToken();
+      if (!token) throw new Error("Session expirée. Reconnectez-vous.");
+      const response = await fetch(`${BRIEFING_URL}/vapid`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || typeof data.publicKey !== "string") throw new Error(data.error || `Serveur ALFRED : réponse ${response.status}`);
+      const registration = await navigator.serviceWorker.ready;
+      let subscription = await registration.pushManager.getSubscription();
+      const key = subscription && subscription.options && subscription.options.applicationServerKey;
+      if (subscription && (!key || bytesToB64Url(key) !== data.publicKey)) {
+        await subscription.unsubscribe();
+        subscription = null;
+      }
+      if (!subscription) subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64UrlToBytes(data.publicKey) });
+      const json = subscription.toJSON();
+      await sb.from("push_subscriptions").delete().eq("endpoint", json.endpoint);
+      const { error } = await sb.from("push_subscriptions").insert({
+        user_id: state.session.user.id,
+        endpoint: json.endpoint,
+        p256dh: json.keys.p256dh,
+        auth: json.keys.auth,
+        device: deviceLabel(),
+      });
+      if (error) throw error;
+      state.ui.pushEndpoint = json.endpoint;
+      await reloadPushSubscriptions();
+      toast("Notification activée sur cet appareil");
+    } catch (error) {
+      toast(errorText(error), "error");
+    } finally {
+      state.ui.pushBusy = false;
+      render();
+    }
+  }
+
+  async function testPush() {
+    try {
+      const token = await accessToken();
+      if (!token) throw new Error("Session expirée. Reconnectez-vous.");
+      const response = await fetch(`${BRIEFING_URL}/test`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.push) throw new Error(data.error || `Serveur ALFRED : réponse ${response.status}`);
+      toast(data.push.sent ? "Notification d'essai envoyée" : "Aucun appareil n'a reçu l'essai : réactivez la notification.", data.push.sent ? "info" : "error");
+      await reloadPushSubscriptions();
+      render();
+    } catch (error) {
+      toast(errorText(error), "error");
+    }
+  }
+
+  async function disablePush() {
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription();
+      const endpoint = subscription ? subscription.endpoint : state.ui.pushEndpoint;
+      if (subscription) await subscription.unsubscribe();
+      if (endpoint) await sb.from("push_subscriptions").delete().eq("endpoint", endpoint);
+      state.ui.pushEndpoint = null;
+      await reloadPushSubscriptions();
+      toast("Notification désactivée sur cet appareil");
+    } catch (error) {
+      toast(errorText(error), "error");
+    }
+    render();
   }
 
   // Retirer un compte : le serveur retire l'accès chez Google, puis efface le compte et son jeton.
@@ -559,7 +718,7 @@
   }
 
   async function exportData() {
-    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings", "user_locations", "device_calendars", "google_accounts"];
+    const tables = ["profiles", "projects", "tasks", "memory_items", "events", "briefings", "user_locations", "device_calendars", "google_accounts", "push_subscriptions"];
     const results = await Promise.all(tables.map((table) => sb.from(table).select("*")));
     const failed = results.find((result) => result.error);
     if (failed) {
@@ -1075,17 +1234,10 @@
     const upcoming = state.data.events.filter(notFinished).slice(0, 4);
     // Priorités : Google Tasks dès qu'un compte y donne accès, sinon les anciennes tâches d'ALFRED.
     const google = state.feed && state.feed.priorities && state.feed.priorities.source === "Google Tasks" ? state.feed.priorities : null;
-    const briefing = state.data.briefing;
-
     return h("main", null,
       header(fmtLongDate(new Date())),
       card(null, null, quickCapture({ compact: true })),
-      h("section", { class: "card briefing" },
-        h("div", { class: "card-head" }, h("h2", null, "Briefing"), briefing ? h("span", { class: "meta" }, `Préparé à ${fmtTime(briefing.generated_at)}`) : null),
-        briefing && briefing.headline
-          ? [h("p", { class: "lead" }, briefing.headline), h("ul", { class: "points" }, (briefing.points || []).map((point) => h("li", null, String(point))))]
-          : h("p", { class: "muted" }, "Le briefing automatique de 07h00 arrivera avec les intégrations (Phase 5)."),
-      ),
+      briefingCard(),
       weatherCard(),
       card("À revoir aujourd'hui", due.length ? `${due.length}` : null,
         due.length ? h("ul", { class: "list" }, due.map((item) => memoryRow(item))) : empty("Rien à revoir aujourd'hui."),
@@ -1388,6 +1540,60 @@
     );
   }
 
+  // Briefing du jour (celui de la veille n'est plus montré). Le titre perd sa date, déjà en tête de page.
+  function briefingCard() {
+    const stored = state.data.briefing;
+    const briefing = stored && stored.headline && stored.briefing_date === todayYmd() ? stored : null;
+    const busy = state.ui.briefingBusy;
+    const headline = briefing ? briefing.headline.replace(/^[^·]*\d{1,2} [^·]* · /, "") : "";
+    const automatic = briefing && briefing.sections && briefing.sections.trigger === "cron";
+    return h("section", { class: "card briefing" },
+      h("div", { class: "card-head" },
+        h("h2", null, "Briefing"),
+        briefing ? h("span", { class: "meta" }, `${automatic ? "Prêt à" : "Préparé à"} ${fmtTime(briefing.generated_at)}`) : null,
+      ),
+      briefing
+        ? [headline ? h("p", { class: "lead" }, headline) : null, h("ul", { class: "points" }, (briefing.points || []).map((point) => h("li", null, String(point))))]
+        : h("p", { class: "muted" }, "Le briefing du jour est rédigé à 07h00. Vous pouvez aussi le préparer maintenant."),
+      h("div", { class: "briefing-foot" },
+        h("p", { class: "source" }, "Rédigé par ALFRED, sans IA · emails : expéditeur et objet seulement."),
+        h("button", { type: "button", class: "btn ghost small", disabled: busy, onclick: prepareBriefing }, busy ? "Préparation…" : briefing ? "Refaire" : "Préparer maintenant"),
+      ),
+    );
+  }
+
+  function pushCard() {
+    if (!state.ui.pushChecked) checkPush();
+    const subscriptions = state.data.pushSubscriptions || [];
+    const here = state.ui.pushEndpoint && subscriptions.some((item) => item.endpoint === state.ui.pushEndpoint);
+    const others = subscriptions.filter((item) => item.endpoint !== state.ui.pushEndpoint).length;
+    let body;
+    if (!pushSupported()) {
+      body = h("p", { class: "muted small" }, "Ouvrez ALFRED depuis son icône sur l'écran d'accueil pour activer la notification (iPhone sous iOS 16.4 ou plus).");
+    } else if (Notification.permission === "denied") {
+      body = h("p", { class: "muted small" }, "Notifications refusées pour ALFRED : réactivez-les dans les Réglages de l'iPhone › Notifications › ALFRED.");
+    } else if (here) {
+      body = [
+        h("p", null, "Activée sur cet appareil."),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", class: "btn ghost small", onclick: testPush }, "Envoyer un essai"),
+          h("button", { type: "button", class: "btn ghost small", onclick: disablePush }, "Désactiver"),
+        ),
+      ];
+    } else {
+      body = [
+        h("p", { class: "muted small" }, "Recevez « Briefing prêt » chaque matin vers 07h00, avec le nombre de rendez-vous, de tâches en retard et d'emails. Gratuit, sans IA."),
+        h("div", { class: "form-actions" },
+          h("button", { type: "button", class: "btn primary small", disabled: state.ui.pushBusy, onclick: enablePush }, state.ui.pushBusy ? "Activation…" : "Activer la notification"),
+        ),
+      ];
+    }
+    return card("Notification du matin", null,
+      body,
+      others ? h("p", { class: "source" }, `Également activée sur ${others} autre${others > 1 ? "s" : ""} appareil${others > 1 ? "s" : ""}.`) : null,
+    );
+  }
+
   function viewSettings() {
     const user = state.session && state.session.user;
     const tokens = state.data.tokens;
@@ -1403,6 +1609,7 @@
         ),
       ),
       googleCard(),
+      pushCard(),
       card("Données envoyées par le widget", null,
         h("p", { class: "muted small" }, "Le widget envoie sa position arrondie à environ 1 km (pour la météo) et les 7 prochains jours du calendrier de l'iPhone. Chaque envoi remplace le précédent, sans historique."),
         h("p", null, state.data.location ? `Position : ${state.data.location.place || "lieu sans nom"} · ${fmtWhen(state.data.location.updated_at)}` : "Position : aucune"),
