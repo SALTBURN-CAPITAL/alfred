@@ -1,7 +1,7 @@
 // Service worker ALFRED : met en cache l'application elle-même pour l'ouvrir hors ligne.
 // Les données (Supabase) ne passent jamais par ce cache.
 // Affiche aussi la notification « Briefing prêt » (Web Push), dont le contenu arrive chiffré.
-const CACHE = "alfred-shell-0.6.0";
+const CACHE = "alfred-shell-0.7.0";
 const SHELL = [
   "./",
   "./index.html",

@@ -5,7 +5,7 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.6.0";
+  const VERSION = "0.7.0";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "alfred-cache-v1";
@@ -82,7 +82,7 @@
       taskProject: "all",
       taskSpace: "all",
       googleBusy: false,
-      briefingBusy: false,
+      profileBusy: false,
       pushBusy: false,
       pushChecked: false,
       pushEndpoint: null,
@@ -424,34 +424,25 @@
     }
   }
 
-  // Briefing : le serveur le rédige à 07h00 ; « Préparer maintenant » le rédige tout de suite (même règles).
-  async function prepareBriefing() {
-    if (state.ui.briefingBusy) return;
-    state.ui.briefingBusy = true;
+  // Formule d'appel du briefing (« Bonjour Monsieur SEMIN »), rangée dans le profil.
+  async function saveDisplayName(event) {
+    event.preventDefault();
+    const input = event.target.querySelector("input[name=display_name]");
+    const value = input.value.replace(/\s+/g, " ").trim().slice(0, 60);
+    state.ui.profileBusy = true;
     render();
     try {
-      const token = await accessToken();
-      if (!token) throw new Error("Session expirée. Reconnectez-vous.");
-      const response = await fetch(`${BRIEFING_URL}/now`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: "{}",
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok || !data.briefing) throw new Error(data.error || `Serveur ALFRED : réponse ${response.status}`);
-      state.data.briefing = {
-        briefing_date: data.briefing.date,
-        generated_at: data.briefing.generatedAt,
-        headline: data.briefing.headline,
-        points: data.briefing.points,
-        sections: { trigger: "manuel" },
-      };
+      const userId = state.session && state.session.user && state.session.user.id;
+      const { data, error } = await sb.from("profiles").update({ display_name: value || null }).eq("user_id", userId).select("*").maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Error("Profil introuvable");
+      state.data.profile = data;
       saveCache();
-      toast("Briefing préparé");
+      toast(value ? "Formule d'appel enregistrée" : "Formule d'appel retirée");
     } catch (error) {
       toast(errorText(error), "error");
     } finally {
-      state.ui.briefingBusy = false;
+      state.ui.profileBusy = false;
       render();
     }
   }
@@ -1172,14 +1163,44 @@
     );
   }
 
-  function marketsSummaryCard() {
+  // Tendance du jour calculée par le serveur (indices pour les marchés, toutes les cryptos suivies).
+  function trendLine(trend, what) {
+    if (!trend) return null;
+    const arrow = trend.direction === "up" ? "↗" : trend.direction === "down" ? "↘" : "→";
+    return h("p", { class: `trend ${trend.direction}` }, `${arrow} ${trend.label.charAt(0).toUpperCase()}${trend.label.slice(1)}`,
+      h("span", { class: "row-meta" }, ` · ${trend.up} en hausse, ${trend.down} en baisse sur ${trend.total} ${what}`));
+  }
+
+  function marketsCard() {
     const feed = state.feed;
-    if (!feed || (!feed.markets && !feed.crypto)) return null;
-    const quotes = ((feed.markets && feed.markets.items) || []).slice(0, 4);
-    const coins = ((feed.crypto && feed.crypto.items) || []).slice(0, 2);
-    return card("Marchés", feed.markets ? freshness(feed.markets, "Différé") : null,
-      h("ul", { class: "list quotes" }, quotes.map((q) => quoteRow(q, q.name)), coins.map((c) => quoteRow(c, c.symbol))),
-      h("a", { class: "more", href: "#marches" }, "Tous les marchés et la crypto"),
+    if (!feed) return null;
+    const markets = feed.markets;
+    if (!markets) return card("Marchés", null, empty("Cours indisponibles pour le moment."));
+    const general = feed.summary && feed.summary.general;
+    const groups = (markets.groups || [{ id: null, label: null }])
+      .map((group) => ({ ...group, items: markets.items.filter((q) => group.id === null || q.group === group.id) }))
+      .filter((group) => group.items.length);
+    return card("Marchés", freshness(markets, "Différé"),
+      trendLine(general && general.markets, "indices"),
+      groups.map((group) => [
+        group.label && groups.length > 1 ? h("p", { class: "sublabel" }, group.label) : null,
+        h("ul", { class: "list quotes" }, group.items.map((q) => quoteRow(q, q.name))),
+      ]),
+      (markets.failed || []).length ? h("p", { class: "source warn" }, `Indisponible pour l'instant : ${markets.failed.join(", ")}`) : null,
+      sourceLine(markets, `Source : ${markets.source} · cours différés`),
+    );
+  }
+
+  function cryptoCard() {
+    const feed = state.feed;
+    if (!feed) return null;
+    const crypto = feed.crypto;
+    if (!crypto) return card("Crypto", null, empty("Cours indisponibles pour le moment."));
+    const general = feed.summary && feed.summary.general;
+    return card("Crypto", freshness(crypto, "24 h"),
+      trendLine(general && general.crypto, "cryptos"),
+      h("ul", { class: "list quotes" }, crypto.items.map((c) => quoteRow(c, c.symbol, c.name))),
+      sourceLine(crypto, `Source : ${crypto.source} · variation sur 24 h`),
     );
   }
 
@@ -1237,7 +1258,6 @@
     return h("main", null,
       header(fmtLongDate(new Date())),
       card(null, null, quickCapture({ compact: true })),
-      briefingCard(),
       weatherCard(),
       card("À revoir aujourd'hui", due.length ? `${due.length}` : null,
         due.length ? h("ul", { class: "list" }, due.map((item) => memoryRow(item))) : empty("Rien à revoir aujourd'hui."),
@@ -1260,7 +1280,8 @@
           return row;
         })) : empty(state.data.calendarSyncedAt ? "Aucun rendez-vous à venir." : "Agenda pas encore synchronisé par le widget."),
       ),
-      marketsSummaryCard(),
+      marketsCard(),
+      cryptoCard(),
       newsSummaryCard(),
       sourcesCard(),
     );
@@ -1540,28 +1561,6 @@
     );
   }
 
-  // Briefing du jour (celui de la veille n'est plus montré). Le titre perd sa date, déjà en tête de page.
-  function briefingCard() {
-    const stored = state.data.briefing;
-    const briefing = stored && stored.headline && stored.briefing_date === todayYmd() ? stored : null;
-    const busy = state.ui.briefingBusy;
-    const headline = briefing ? briefing.headline.replace(/^[^·]*\d{1,2} [^·]* · /, "") : "";
-    const automatic = briefing && briefing.sections && briefing.sections.trigger === "cron";
-    return h("section", { class: "card briefing" },
-      h("div", { class: "card-head" },
-        h("h2", null, "Briefing"),
-        briefing ? h("span", { class: "meta" }, `${automatic ? "Prêt à" : "Préparé à"} ${fmtTime(briefing.generated_at)}`) : null,
-      ),
-      briefing
-        ? [headline ? h("p", { class: "lead" }, headline) : null, h("ul", { class: "points" }, (briefing.points || []).map((point) => h("li", null, String(point))))]
-        : h("p", { class: "muted" }, "Le briefing du jour est rédigé à 07h00. Vous pouvez aussi le préparer maintenant."),
-      h("div", { class: "briefing-foot" },
-        h("p", { class: "source" }, "Rédigé par ALFRED, sans IA · emails : expéditeur et objet seulement."),
-        h("button", { type: "button", class: "btn ghost small", disabled: busy, onclick: prepareBriefing }, busy ? "Préparation…" : briefing ? "Refaire" : "Préparer maintenant"),
-      ),
-    );
-  }
-
   function pushCard() {
     if (!state.ui.pushChecked) checkPush();
     const subscriptions = state.data.pushSubscriptions || [];
@@ -1582,7 +1581,7 @@
       ];
     } else {
       body = [
-        h("p", { class: "muted small" }, "Recevez « Briefing prêt » chaque matin vers 07h00, avec le nombre de rendez-vous, de tâches en retard et d'emails. Gratuit, sans IA."),
+        h("p", { class: "muted small" }, "Recevez chaque matin vers 07h00 le début de votre briefing : météo et agenda du jour. Le briefing complet est dans le widget."),
         h("div", { class: "form-actions" },
           h("button", { type: "button", class: "btn primary small", disabled: state.ui.pushBusy, onclick: enablePush }, state.ui.pushBusy ? "Activation…" : "Activer la notification"),
         ),
@@ -1603,6 +1602,12 @@
       card("Compte", null,
         h("p", null, user ? user.email : ""),
         h("p", { class: "muted small" }, `Fuseau : ${(state.data.profile && state.data.profile.timezone) || "Europe/Paris"}`),
+        h("form", { class: "name-form", onsubmit: saveDisplayName },
+          field("Formule d'appel du briefing",
+            h("input", { name: "display_name", type: "text", maxlength: "60", autocomplete: "off", placeholder: "Monsieur SEMIN", value: (state.data.profile && state.data.profile.display_name) || "" }),
+            "Le widget commence par « Bonjour » suivi de cette formule."),
+          h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn ghost small", disabled: state.ui.profileBusy }, state.ui.profileBusy ? "Enregistrement…" : "Enregistrer")),
+        ),
         h("div", { class: "form-actions" },
           h("button", { type: "button", class: "btn ghost", onclick: () => openSheet("password") }, "Changer le mot de passe"),
           h("button", { type: "button", class: "btn ghost", onclick: signOut }, "Se déconnecter"),
