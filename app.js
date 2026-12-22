@@ -5,7 +5,7 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.7.0";
+  const VERSION = "0.7.1";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "alfred-cache-v1";
@@ -1014,6 +1014,36 @@
 
   const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;
 
+  // Emails à regarder : tri de Gemini (expéditeur et objet seulement) quand il est branché, sinon marquage de Gmail.
+  function pickRow(pick) {
+    return h("li", { class: "row" },
+      h("span", { class: "row-main static" },
+        h("span", { class: "row-title important" }, pick.sender),
+        h("span", { class: "row-meta mail-subject" }, pick.subject),
+        pick.reason ? h("span", { class: "row-meta pick-reason" }, pick.reason) : null,
+      ),
+    );
+  }
+
+  function importantBlock(space) {
+    if (Array.isArray(space.aiPicks)) {
+      return space.aiPicks.length
+        ? [h("p", { class: "sublabel" }, "À regarder selon Gemini"), h("ul", { class: "list" }, space.aiPicks.map(pickRow))]
+        : space.unread ? h("p", { class: "muted small" }, "Gemini ne voit rien d'important parmi ces non lus.") : null;
+    }
+    const flagged = (space.items || []).filter((item) => item.important);
+    return flagged.length ? [h("p", { class: "sublabel" }, "Importants selon Gmail"), h("ul", { class: "list" }, flagged.slice(0, 3).map(mailRow))] : null;
+  }
+
+  // Derniers non lus, sans répéter ceux déjà cités comme importants.
+  function latestBlock(space) {
+    const key = (item) => `${item.sender}|${item.subject}`.toLowerCase();
+    const shown = new Set((Array.isArray(space.aiPicks) ? space.aiPicks : space.items.filter((item) => item.important).slice(0, 3)).map(key));
+    const rest = space.items.filter((item) => !shown.has(key(item))).slice(0, 3);
+    if (!rest.length) return null;
+    return [shown.size ? h("p", { class: "sublabel" }, "Derniers non lus") : null, h("ul", { class: "list" }, rest.map(mailRow))];
+  }
+
   function emailsCard() {
     const emails = state.feed && state.feed.emails;
     if (!emails) return null;
@@ -1027,11 +1057,13 @@
             h("span", { class: `meta${space.status === "reconnecter" ? " warn" : ""}` },
               space.status === "reconnecter" ? "À reconnecter" : space.unread === null ? "Pas encore lu" : plural(space.unread, "non lu") + (space.capped ? " et plus" : "")),
           ),
+          importantBlock(space),
+          space.aiError ? h("p", { class: "source warn" }, `Tri de Gemini indisponible : ${space.aiError}`) : null,
           space.items.length
-            ? h("ul", { class: "list" }, space.items.slice(0, 3).map(mailRow))
+            ? latestBlock(space)
             : h("p", { class: "empty small" }, space.status === "reconnecter" ? "Accès Google à renouveler dans Réglages." : emails.hours ? `Aucun email non lu depuis ${emails.hours} h.` : "Aucun email non lu à signaler."),
         )),
-      h("p", { class: "source" }, `Gmail : non lus de la boîte de réception${emails.hours ? ` reçus depuis ${emails.hours} h` : ""}, hors promotions et réseaux sociaux · lecture seule : aucun email n'est envoyé, archivé ni supprimé.`),
+      h("p", { class: "source" }, `Gmail : non lus de la boîte de réception${emails.hours ? ` reçus depuis ${emails.hours} h` : ""}, hors promotions et réseaux sociaux · lecture seule : aucun email n'est envoyé, archivé ni supprimé.${emails.ai ? " Tri des importants par Gemini, à partir de l'expéditeur et de l'objet seulement." : ""}`),
     );
   }
 
