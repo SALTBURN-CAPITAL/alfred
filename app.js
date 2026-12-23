@@ -1,11 +1,12 @@
 // ALFRED — web app
-// Saisie et consultation : Aujourd'hui, Mémoire, Tâches, Agenda, Projets, Réglages.
+// Saisie et consultation : Aujourd'hui, Alfred, Mémoire, Tâches, Agenda, Projets, Réglages.
+// Alfred (Gemini, côté serveur) discute, note et programme des rappels : tout ce qu'il crée reste dans ALFRED.
 // Gmail et Google Tasks sont lus par le serveur, en lecture seule, et rangés par espace (Perso, GEXIA…).
 // Tout le contenu saisi est inséré dans le DOM comme texte (jamais comme HTML).
 "use strict";
 
 (() => {
-  const VERSION = "0.7.1";
+  const VERSION = "0.8.0";
   const PASSWORD_MIN = 12;
   const LOCALE = "fr-FR";
   const CACHE_KEY = "alfred-cache-v1";
@@ -32,7 +33,7 @@
   const SCOPE_GMAIL = "https://www.googleapis.com/auth/gmail.readonly";
   const SCOPE_TASKS = "https://www.googleapis.com/auth/tasks.readonly";
   const KNOWN_SPACES = ["Perso", "GEXIA", "SALTBURN CAPITAL"];
-  // Briefing de 07h00 rédigé par le serveur (sans IA) et notification « Briefing prêt ».
+  // Briefing de 07h00, notification « Briefing prêt » et Alfred (route /chat) : fonction « briefing » du serveur.
   const BRIEFING_URL = config.url + "/functions/v1/briefing";
   const sb = window.supabase.createClient(config.url, config.key, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit", storageKey: "alfred-auth" },
@@ -55,6 +56,7 @@
 
   const TABS = [
     { id: "aujourdhui", label: "Aujourd'hui", icon: "sun" },
+    { id: "alfred", label: "Alfred", icon: "alfred" },
     { id: "memoire", label: "Mémoire", icon: "tray" },
     { id: "taches", label: "Tâches", icon: "check" },
     { id: "agenda", label: "Agenda", icon: "calendar" },
@@ -62,7 +64,7 @@
   ];
   const SUBVIEWS = { projets: "plus", marches: "plus", actualites: "plus", reglages: "plus" };
   // Ancres utilisées par le widget et par les anciennes versions.
-  const ALIASES = { briefing: "aujourdhui", meteo: "aujourdhui", emails: "aujourdhui", notes: "memoire", priorites: "taches", crypto: "marches" };
+  const ALIASES = { assistant: "alfred", discussion: "alfred", briefing: "aujourdhui", meteo: "aujourdhui", emails: "aujourdhui", notes: "memoire", priorites: "taches", crypto: "marches" };
 
   const state = {
     session: null,
@@ -72,6 +74,7 @@
     feedError: null,
     offline: !navigator.onLine,
     loading: false,
+    chat: emptyChat(),
     ui: {
       loginStep: "password",
       loginNotice: "",
@@ -88,8 +91,14 @@
       pushEndpoint: null,
       sheet: null,
       newToken: null,
+      chatDraft: "",
+      chatScroll: false,
     },
   };
+
+  function emptyChat() {
+    return { messages: [], loaded: false, loading: false, sending: false, error: null };
+  }
 
   function emptyData() {
     return { profile: null, projects: [], tasks: [], memory: [], events: [], calendarSyncedAt: null, briefing: null, tokens: [], location: null, googleAccounts: [], pushSubscriptions: [] };
@@ -129,6 +138,8 @@
     refresh: ["M20 11a8 8 0 1 0-2.3 5.7", "M20 5v6h-6"],
     mic: ["M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z", "M5 11a7 7 0 0 0 14 0", "M12 18v3"],
     chevron: ["M9 6l6 6-6 6"],
+    alfred: ["M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9l-4 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z", "M8.5 10.5h.01", "M12 10.5h.01", "M15.5 10.5h.01"],
+    send: ["M12 19V5", "M6 11l6-6 6 6"],
   };
 
   function icon(name, size = 22) {
@@ -335,6 +346,7 @@
     try {
       await flushQueue();
       const feedTask = loadFeed();
+      const chatTask = loadChat();
       const results = await Promise.all([
         sb.from("profiles").select("*").maybeSingle(),
         sb.from("projects").select("*").order("position").order("name"),
@@ -364,6 +376,7 @@
         pushSubscriptions: pushSubscriptions || [],
       };
       await feedTask;
+      await chatTask;
       state.syncedAt = new Date().toISOString();
       state.offline = false;
       saveCache();
@@ -395,6 +408,108 @@
     } catch (error) {
       state.feedError = errorText(error);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Alfred : conversation lue dans la base (RLS), réponses rédigées par le serveur
+  // -------------------------------------------------------------------------
+
+  const CHAT_MAX = 1000;
+
+  async function loadChat() {
+    if (!state.session || state.chat.sending) return;
+    state.chat.loading = true;
+    const { data, error } = await sb
+      .from("assistant_messages")
+      .select("id, role, content, actions, sources, created_at")
+      .order("created_at", { ascending: false })
+      .limit(60);
+    state.chat.loading = false;
+    if (error || state.chat.sending) return;
+    const messages = (data || []).reverse();
+    if (messages.length !== state.chat.messages.length) state.ui.chatScroll = true;
+    state.chat.messages = messages;
+    state.chat.loaded = true;
+  }
+
+  // Après une action d'Alfred (note, rappel, « fait ») : la Mémoire est relue.
+  async function refreshMemory() {
+    const { data, error } = await sb.from("memory_items").select("*").order("created_at", { ascending: false }).limit(500);
+    if (error) return;
+    state.data.memory = data || [];
+    saveCache();
+  }
+
+  async function sendToAlfred(text) {
+    const message = String(text || "").trim();
+    if (!message || state.chat.sending) return;
+    if (message.length > CHAT_MAX) {
+      state.chat.error = "Message trop long : 1 000 caractères au plus.";
+      render();
+      return;
+    }
+    if (!navigator.onLine) {
+      state.chat.error = "Hors ligne : Alfred vous répondra au retour du réseau.";
+      render();
+      return;
+    }
+    const pending = { id: `local-${Date.now()}`, role: "user", content: message, actions: [], sources: [], created_at: new Date().toISOString() };
+    state.chat.messages.push(pending);
+    state.chat.sending = true;
+    state.chat.error = null;
+    state.ui.chatDraft = "";
+    state.ui.chatScroll = true;
+    render();
+    try {
+      const token = await accessToken();
+      if (!token) throw Object.assign(new Error("Session expirée. Reconnectez-vous."), { status: 401 });
+      const response = await fetch(`${BRIEFING_URL}/chat`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ message }),
+      });
+      let body = null;
+      try {
+        body = await response.json();
+      } catch {
+        body = null;
+      }
+      if (!response.ok || !body || typeof body.reply !== "string") {
+        const fallback = response.status === 401 ? "Session expirée. Reconnectez-vous." : `Alfred ne répond pas pour l'instant (erreur ${response.status}).`;
+        throw Object.assign(new Error((body && typeof body.error === "string" && body.error) || fallback), { status: response.status });
+      }
+      const actions = Array.isArray(body.actions) ? body.actions : [];
+      state.chat.messages.push({
+        id: `local-${Date.now()}-a`,
+        role: "assistant",
+        content: body.reply,
+        actions,
+        sources: Array.isArray(body.sources) ? body.sources : [],
+        created_at: typeof body.at === "string" ? body.at : new Date().toISOString(),
+      });
+      if (actions.length) await refreshMemory();
+    } catch (error) {
+      // Message rendu à la zone de saisie : rien n'est perdu.
+      state.chat.messages = state.chat.messages.filter((item) => item !== pending);
+      state.ui.chatDraft = message;
+      state.chat.error = error && error.status ? error.message : errorText(error);
+    } finally {
+      state.chat.sending = false;
+      state.ui.chatScroll = true;
+      render();
+    }
+  }
+
+  async function clearChat() {
+    const { error } = await sb.from("assistant_messages").delete().eq("user_id", state.session.user.id);
+    if (error) {
+      toast(errorText(error), "error");
+      return;
+    }
+    state.chat.messages = [];
+    state.chat.error = null;
+    toast("Conversation effacée");
+    render();
   }
 
   // Relier un compte Google : le serveur prépare la demande, puis Google affiche son écran de consentement.
@@ -918,8 +1033,10 @@
   function memoryRow(item, { actions = true } = {}) {
     const meta = [
       item.category ? CATEGORY_LABEL[item.category] : null,
-      `Ajoutée le ${fmtDayMonth(item.created_at)}`,
-      item.review_on ? `À revoir : ${dayLabel(item.review_on).toLowerCase()}` : null,
+      item.origin === "alfred" ? `Notée par Alfred le ${fmtDayMonth(item.created_at)}` : `Ajoutée le ${fmtDayMonth(item.created_at)}`,
+      item.remind_at
+        ? `Rappel ${fmtReminder(item.remind_at)}${item.reminded_at ? " · envoyé" : ""}`
+        : item.review_on ? `À revoir : ${dayLabel(item.review_on).toLowerCase()}` : null,
       item.pending ? "En attente de réseau" : null,
     ].filter(Boolean).join(" · ");
     return h("li", { class: "row" },
@@ -1319,6 +1436,174 @@
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Alfred : discussion
+  // -------------------------------------------------------------------------
+
+  const CHAT_SUGGESTIONS = [
+    ["Qu'ai-je au programme aujourd'hui ?", true],
+    ["Quels mails dois-je regarder ?", true],
+    ["Rappelle-moi demain à 9h de ", false],
+    ["Note une idée : ", false],
+  ];
+
+  function fmtReminder(iso) {
+    const date = new Date(iso);
+    const day = ymd(date);
+    const label = day === todayYmd() ? "aujourd'hui" : day === offsetYmd(1) ? "demain" : date.toLocaleDateString(LOCALE, { weekday: "short", day: "numeric", month: "short" });
+    return `${label} à ${fmtTime(iso)}`;
+  }
+
+  // Les réponses sont affichées comme du texte : les marques de mise en forme de Gemini sont retirées.
+  function cleanReply(text) {
+    return String(text)
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/^#{1,6}\s*/gm, "")
+      .replace(/^\s*[*-]\s+/gm, "• ")
+      .trim();
+  }
+
+  const shorten = (text, max) => (String(text).length > max ? `${String(text).slice(0, max - 1)}…` : String(text));
+
+  function actionChip(action) {
+    const label = shorten(action.label || "", 48);
+    const text = action.type === "rappel" && action.when
+      ? `Rappel ${fmtReminder(action.when)} · ${label}`
+      : action.type === "fait" ? `Archivée · ${label}` : `Note ajoutée · ${label}`;
+    return h("a", {
+      class: "chip action",
+      href: "#memoire",
+      onclick: () => { state.ui.memoryFilter = action.type === "fait" ? "archived" : "inbox"; },
+    }, text);
+  }
+
+  function chatBubble(message) {
+    const mine = message.role === "user";
+    const actions = !mine && Array.isArray(message.actions) ? message.actions.filter((action) => action && ["note", "rappel", "fait"].includes(action.type)) : [];
+    const sources = !mine && Array.isArray(message.sources)
+      ? message.sources.filter((source) => source && typeof source.url === "string" && /^https:\/\//.test(source.url)).slice(0, 5)
+      : [];
+    return h("li", { class: `bubble-row ${mine ? "mine" : "alfred"}` },
+      h("div", { class: "bubble" }, mine ? message.content : cleanReply(message.content)),
+      actions.length ? h("div", { class: "chat-actions" }, actions.map(actionChip)) : null,
+      sources.length
+        ? h("p", { class: "chat-sources" }, "Sources : ", sources.map((source) =>
+            h("a", { href: source.url, target: "_blank", rel: "noopener noreferrer" }, shorten(source.title || new URL(source.url).hostname, 40))))
+        : null,
+      h("span", { class: "bubble-time" }, fmtWhen(message.created_at)),
+    );
+  }
+
+  function chatComposer() {
+    const offline = state.offline || !navigator.onLine;
+    const busy = state.chat.sending;
+    const input = h("textarea", {
+      rows: 1,
+      maxlength: CHAT_MAX,
+      value: state.ui.chatDraft,
+      placeholder: offline ? "Hors ligne" : "Écrivez à Alfred…",
+      "aria-label": "Message pour Alfred",
+      enterkeyhint: "send",
+      "data-focus-key": "chat",
+      disabled: offline,
+      oninput: () => {
+        state.ui.chatDraft = input.value;
+        grow();
+      },
+      onkeydown: (event) => {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          submit();
+        }
+      },
+    });
+    const grow = () => {
+      input.style.height = "auto";
+      input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+    };
+    requestAnimationFrame(grow);
+    const submit = () => {
+      if (busy || offline) return;
+      sendToAlfred(input.value);
+    };
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const mic = Recognition && !offline
+      ? h("button", {
+          type: "button",
+          class: "icon-btn",
+          "aria-label": "Dicter",
+          onclick: () => {
+            const recognition = new Recognition();
+            recognition.lang = "fr-FR";
+            recognition.interimResults = false;
+            recognition.onresult = (event) => {
+              const transcript = Array.from(event.results).map((result) => result[0].transcript).join(" ");
+              input.value = `${input.value ? `${input.value} ` : ""}${transcript}`.trim();
+              input.dispatchEvent(new Event("input"));
+            };
+            recognition.onerror = () => toast("Dictée indisponible : utilisez le micro du clavier.", "error");
+            recognition.start();
+            toast("Parlez…");
+          },
+        }, icon("mic", 20))
+      : null;
+    return h("form", { class: "composer", onsubmit: (event) => { event.preventDefault(); submit(); } },
+      input,
+      mic,
+      // Le bouton ne prend pas le focus : la zone de saisie (et le clavier de l'iPhone) restent ouverts.
+      h("button", { type: "submit", class: "send-btn", "aria-label": "Envoyer", disabled: busy || offline, onmousedown: (event) => event.preventDefault() }, icon("send", 20)),
+    );
+  }
+
+  function viewAlfred() {
+    const chat = state.chat;
+    const name = (state.data.profile && state.data.profile.display_name) || "Monsieur";
+    const messages = chat.messages;
+    const offline = state.offline || !navigator.onLine;
+    const welcome = h("li", { class: "bubble-row alfred" },
+      h("div", { class: "bubble" },
+        `Bonjour ${name}. Je peux noter une idée ou un pense-bête, programmer un rappel (une notification arrive à l'heure dite), `
+        + "répondre sur votre journée à partir d'ALFRED (agenda, tâches, mails, météo, marchés, actualités) ou chercher sur internet. "
+        + "Tout ce que je note reste dans ALFRED."),
+    );
+    return h("main", { class: "chat-view" },
+      header("Alfred", "Votre majordome, propulsé par Gemini"),
+      !chat.loaded && chat.loading && !messages.length ? empty("Chargement de la conversation…") : null,
+      h("ol", { class: "chat", "aria-live": "polite" },
+        messages.length ? messages.map(chatBubble) : welcome,
+        chat.sending ? h("li", { class: "bubble-row alfred" }, h("div", { class: "bubble thinking" }, h("span", { class: "dots", "aria-hidden": "true" }, h("i"), h("i"), h("i")), "Alfred réfléchit…")) : null,
+      ),
+      !messages.length && !chat.sending
+        ? h("div", { class: "chips suggestions" }, CHAT_SUGGESTIONS.map(([text, direct]) =>
+            h("button", {
+              type: "button",
+              class: "chip",
+              disabled: offline,
+              onclick: () => {
+                if (direct) {
+                  sendToAlfred(text);
+                  return;
+                }
+                state.ui.chatDraft = text;
+                render();
+                const input = document.querySelector("[data-focus-key=chat]");
+                if (input) {
+                  input.focus();
+                  input.setSelectionRange(text.length, text.length);
+                }
+              },
+            }, direct ? text : `${text.trim()} …`)))
+        : null,
+      chat.error ? h("p", { class: "notice chat-error", role: "alert" }, chat.error) : null,
+      offline ? h("p", { class: "source center" }, "Hors ligne : Alfred répondra au retour du réseau.") : null,
+      chatComposer(),
+      h("p", { class: "source chat-note" }, "Les questions passent par Gemini (offre gratuite de Google). Pour les mails, Alfred ne voit que l'expéditeur et l'objet."),
+      messages.length && !chat.sending
+        ? h("div", { class: "form-actions start" }, confirmButton("Effacer la conversation", "Confirmer l'effacement", clearChat))
+        : null,
+    );
+  }
+
   function viewMemory() {
     const filter = state.ui.memoryFilter;
     const items = state.data.memory.filter((item) => {
@@ -1715,18 +2000,35 @@
       const content = h("textarea", { rows: 5, maxlength: 5000, value: item.content, "aria-label": "Texte" });
       const category = h("select", { "aria-label": "Catégorie" }, categoryOptions(item.category));
       const review = h("input", { type: "date", value: item.review_on || "", "aria-label": "Date de consultation" });
+      const localInput = (iso) => {
+        const date = new Date(iso);
+        return `${ymd(date)}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      };
+      const remind = h("input", { type: "datetime-local", value: item.remind_at ? localInput(item.remind_at) : "", "aria-label": "Rappel" });
       body = h("form", {
         class: "form",
         onsubmit: async (event) => {
           event.preventDefault();
           const text = content.value.trim();
           if (!text) return;
-          await updateMemory(item.id, { content: text, category: category.value || null, review_on: review.value || null }, "Note enregistrée");
+          const patch = { content: text, category: category.value || null, review_on: review.value || null };
+          // Rappel modifié ou retiré : il repartira à la nouvelle heure (une seule notification).
+          const remindAt = remind.value ? localIso(remind.value.slice(0, 10), remind.value.slice(11, 16)) : null;
+          const before = item.remind_at ? localIso(localInput(item.remind_at).slice(0, 10), localInput(item.remind_at).slice(11, 16)) : null;
+          if (remindAt !== before) {
+            patch.remind_at = remindAt;
+            patch.reminded_at = null;
+            if (remindAt && !patch.review_on) patch.review_on = remind.value.slice(0, 10);
+          }
+          await updateMemory(item.id, patch, "Note enregistrée");
           closeSheet();
         },
       },
         field("Texte", content),
         h("div", { class: "grid2" }, field("Catégorie", category), field("À revoir le", review)),
+        field("Rappel", remind, item.reminded_at && item.remind_at
+          ? `Notification envoyée ${fmtReminder(item.remind_at)}. Changez l'heure pour un nouveau rappel.`
+          : "Une notification arrive sur l'iPhone à cette heure. Laissez vide pour aucun rappel."),
         h("div", { class: "form-actions" }, h("button", { type: "submit", class: "btn primary" }, "Enregistrer")),
         h("div", { class: "sheet-actions" },
           item.status === "converted" ? h("p", { class: "muted small" }, "Transformée en tâche avec une version précédente.") : null,
@@ -1938,6 +2240,8 @@
       // Ignoré.
     }
     state.data = emptyData();
+    state.chat = emptyChat();
+    state.ui.chatDraft = "";
     state.feed = null;
     state.feedError = null;
     state.syncedAt = null;
@@ -1952,6 +2256,7 @@
   const VIEWS = {
     aujourdhui: viewToday,
     memoire: viewMemory,
+    alfred: viewAlfred,
     taches: viewTasks,
     agenda: viewAgenda,
     plus: viewMore,
@@ -1974,9 +2279,29 @@
     const route = currentRoute();
     const scroll = window.scrollY;
     const sameRoute = root.dataset.route === route;
+    // La zone de saisie d'Alfred garde le focus (et le clavier de l'iPhone) quand la vue se redessine.
+    const active = document.activeElement;
+    const focusKey = active && active.dataset ? active.dataset.focusKey : null;
+    const selection = focusKey ? [active.selectionStart, active.selectionEnd] : null;
     root.dataset.route = route;
     root.replaceChildren(VIEWS[route](), tabBar(route), sheet() || document.createTextNode(""));
-    window.scrollTo(0, sameRoute ? scroll : 0);
+    if (route === "alfred" && (!sameRoute || state.ui.chatScroll)) {
+      state.ui.chatScroll = false;
+      window.scrollTo(0, document.documentElement.scrollHeight);
+    } else {
+      window.scrollTo(0, sameRoute ? scroll : 0);
+    }
+    if (focusKey) {
+      const again = root.querySelector(`[data-focus-key="${focusKey}"]`);
+      if (again && !again.disabled) {
+        again.focus({ preventScroll: true });
+        try {
+          again.setSelectionRange(selection[0], selection[1]);
+        } catch {
+          // Champ sans sélection : ignoré.
+        }
+      }
+    }
   }
 
   async function start() {
