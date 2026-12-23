@@ -1562,8 +1562,8 @@
     const offline = state.offline || !navigator.onLine;
     const welcome = h("li", { class: "bubble-row alfred" },
       h("div", { class: "bubble" },
-        `Bonjour ${name}. Je peux noter une idée ou un pense-bête, programmer un rappel (une notification arrive à l'heure dite), `
-        + "répondre sur votre journée à partir d'ALFRED (agenda, tâches, mails, météo, marchés, actualités) ou chercher sur internet. "
+        `Bonjour ${name}. Je peux noter une idée ou un pense-bête, programmer un rappel (une notification arrive à l'heure dite) `
+        + "et répondre sur votre journée à partir d'ALFRED : agenda, tâches, mails, météo, marchés, actualités. "
         + "Tout ce que je note reste dans ALFRED."),
     );
     return h("main", { class: "chat-view" },
